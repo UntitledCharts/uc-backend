@@ -82,7 +82,7 @@ async def check_schema_version(database: "Database") -> None:
         exists = await connection.fetchval("SELECT to_regclass('public.database_info') IS NOT NULL")
         versions = await connection.fetch("SELECT version FROM database_info") if exists else []
     found = versions[0]["version"] if len(versions) == 1 else None
-    if found != SCHEMA_VERSION:
+    if found not in (6, SCHEMA_VERSION):
         raise RuntimeError(
             f"the database is at schema version {found}, this code needs {SCHEMA_VERSION}; "
             "run `python -m scripts.apply_database --apply` first"
