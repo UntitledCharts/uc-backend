@@ -759,10 +759,12 @@ class SiteAssets(Schema):
     Attributes:
         banner: Server banner, also the default profile banner, as PNG.
         banner_webp: The same banner as WebP, smaller for the website.
+        sonolus_banner: The banner cropped to a 6:1 strip for the Sonolus server, as PNG.
     """
 
     banner: FileRef | None = None
     banner_webp: FileRef | None = None
+    sonolus_banner: FileRef | None = None
 
 
 class Limits(Schema):

@@ -264,6 +264,7 @@ async def get_assets(
     return schemas.SiteAssets(
         banner=public_assets.file_ref(context.storage, public_assets.BANNER),
         banner_webp=public_assets.file_ref(context.storage, public_assets.BANNER_WEBP),
+        sonolus_banner=public_assets.file_ref(context.storage, public_assets.BANNER_SONOLUS),
     )
 
 

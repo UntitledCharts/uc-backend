@@ -9,6 +9,7 @@ DIRECTORY = Path(__file__).resolve().parent.parent / "assets"
 STORAGE_PREFIX = "assets/"
 BANNER = "banner.png"
 BANNER_WEBP = "banner.webp"
+BANNER_SONOLUS = "banner_sonolus.png"
 
 
 def storage_key(path: str) -> str:
