@@ -124,7 +124,8 @@ def level_data_seconds(level_data: bytes, limit: int) -> float:
 
     next_sekai = rg_converters.format.sonolus_leveldata.next_sekai
     return next_sekai.loads(
-        level_data, next_sekai.ImportOptions(max_decompressed_size=limit)
+        level_data,
+        next_sekai.ImportOptions(error_on_unsupported_feature=False, max_decompressed_size=limit),
     ).duration
 
 
@@ -154,7 +155,12 @@ def convert_chart(raw: bytes, limit: int) -> tuple[bytes, float]:
     try:
         if detected == "next_sekai":
             if raw[:4] == ZIP_MAGIC:
-                score = next_sekai.loads(raw, next_sekai.ImportOptions(max_decompressed_size=limit))
+                score = next_sekai.loads(
+                    raw,
+                    next_sekai.ImportOptions(
+                        error_on_unsupported_feature=False, max_decompressed_size=limit
+                    ),
+                )
                 converted, _ = next_sekai.dumps(
                     score, next_sekai.ExportOptions(max_decompressed_size=limit)
                 )
