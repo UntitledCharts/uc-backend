@@ -11,7 +11,7 @@ from app.settings import DatabaseConfig
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 Connection = asyncpg.Connection | PoolConnectionProxy
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class Database:

@@ -1,11 +1,8 @@
 import argparse
 import asyncio
-import multiprocessing
-import os
 import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import aiohttp
@@ -14,7 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from app.database import staff_actions as staff_actions_db
 from app.database.core import Database, fetch_value
-from app.services import audio, conversion
+from app.services import audio
 from app.services.storage import Storage, StorageError
 from app.settings import Config, Constants
 from scripts._common import (
@@ -54,10 +51,6 @@ DELETE_QUERY = """
       AND ($4::bool OR status = 'PUBLIC' OR scheduled_publish IS NOT NULL)
     RETURNING id
 """
-STORE_SECONDS_QUERY = """
-    UPDATE charts SET chart_seconds = $2
-    WHERE id = $1 AND chart_file_hash = $3 AND chart_seconds IS NULL
-"""
 
 
 class CheckFailure(Exception):
@@ -89,7 +82,7 @@ class Chart:
         title: Title.
         music_hash: SHA-1 of the music file.
         chart_hash: SHA-1 of the level data.
-        chart_seconds: Stored time of the last note, None until measured.
+        chart_seconds: Time of the last note.
         scheduled: Whether the chart is waiting for a scheduled release.
     """
 
@@ -99,7 +92,7 @@ class Chart:
     title: str
     music_hash: str | None
     chart_hash: str | None
-    chart_seconds: float | None
+    chart_seconds: float
     scheduled: bool
 
     @property
@@ -120,14 +113,12 @@ class Verdict:
         chart: The chart.
         reason: REASON_SONG or REASON_CHART when the chart breaks a rule, else None.
         seconds: The length that broke the rule.
-        measured: Last-note time measured for a chart without a stored one.
         failure: Why the chart couldn't be checked, or None.
     """
 
     chart: Chart
     reason: str | None = None
     seconds: float | None = None
-    measured: float | None = None
     failure: str | None = None
 
 
@@ -137,55 +128,26 @@ class Scan:
     Attributes:
         storage: Open storage client.
         constants: Validated constants.yml.
-        limit: Largest decompressed level data size accepted.
-        memory_limit: Largest memory one measuring process may use, in bytes.
         slots: Charts checked at once.
         threads: Threads running ffprobe.
-        processes: Processes reading level data.
     """
 
-    def __init__(
-        self,
-        storage: Storage,
-        constants: Constants,
-        limit: int,
-        memory_limit: int,
-        concurrency: int,
-    ) -> None:
+    def __init__(self, storage: Storage, constants: Constants, concurrency: int) -> None:
         """Create a scan.
 
         Args:
             storage: Open storage client.
             constants: Validated constants.yml.
-            limit: Largest decompressed level data size accepted.
-            memory_limit: Largest memory one measuring process may use, in bytes.
             concurrency: Charts checked at once.
         """
         self.storage = storage
         self.constants = constants
-        self.limit = limit
-        self.memory_limit = memory_limit
         self.slots = asyncio.Semaphore(concurrency)
         self.threads = ThreadPoolExecutor(max_workers=concurrency)
-        self.processes = self._pool()
-
-    def _pool(self) -> ProcessPoolExecutor:
-        """Start measuring processes capped like the API's conversion children, spawned by this one.
-
-        Returns:
-            ProcessPoolExecutor: The pool.
-        """
-        return ProcessPoolExecutor(
-            max_workers=os.cpu_count() or 1,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=conversion.confine,
-            initargs=(self.memory_limit, os.getpid()),
-        )
 
     def close(self) -> None:
-        """Stop the worker threads and processes."""
+        """Stop the worker threads."""
         self.threads.shutdown(wait=False, cancel_futures=True)
-        self.processes.shutdown(wait=False, cancel_futures=True)
 
     async def download(self, chart: Chart, file_hash: str, kind: str) -> bytes:
         """Download one of a chart's files.
@@ -207,30 +169,6 @@ class Scan:
             raise CheckFailure(f"{kind} file missing", key)
         return stored[0]
 
-    async def chart_seconds(self, chart: Chart, file_hash: str) -> float:
-        """Measure when a chart's last note plays.
-
-        Args:
-            chart: The chart.
-            file_hash: Level data hash.
-
-        Returns:
-            float: Time of the last note in seconds.
-        """
-        data = await self.download(chart, file_hash, REASON_CHART)
-        pool = self.processes
-        try:
-            return await asyncio.get_running_loop().run_in_executor(
-                pool, conversion.level_data_seconds, data, self.limit
-            )
-        except BrokenProcessPool:
-            if self.processes is pool:
-                self.processes = self._pool()
-                pool.shutdown(wait=False, cancel_futures=True)
-            raise CheckFailure("chart unreadable", "the measuring process crashed") from None
-        except Exception as error:
-            raise CheckFailure("chart unreadable", repr(error)) from None
-
     async def song_seconds(self, chart: Chart, file_hash: str) -> float:
         """Measure how long a chart's song plays.
 
@@ -250,7 +188,7 @@ class Scan:
         return seconds
 
     async def check(self, chart: Chart) -> Verdict:
-        """Check a chart against both rules, so a probe failing for one rule doesn't skip the other.
+        """Check a chart against the stored chart length, then the song length.
 
         Args:
             chart: The chart.
@@ -259,25 +197,19 @@ class Scan:
             Verdict: What was found.
         """
         async with self.slots:
-            measured: float | None = None
-            failure: str | None = None
-            if chart.going_public and chart.chart_hash is not None:
-                try:
-                    seconds = chart.chart_seconds
-                    if seconds is None:
-                        seconds = measured = await self.chart_seconds(chart, chart.chart_hash)
-                    if seconds < self.constants.charts.min_public_chart_seconds:
-                        return Verdict(chart, REASON_CHART, seconds, measured)
-                except CheckFailure as error:
-                    failure = error.reason
+            if (
+                chart.going_public
+                and chart.chart_seconds < self.constants.charts.min_public_chart_seconds
+            ):
+                return Verdict(chart, REASON_CHART, chart.chart_seconds)
             if chart.music_hash is not None:
                 try:
                     seconds = await self.song_seconds(chart, chart.music_hash)
                     if seconds < self.constants.audio.min_music_seconds:
-                        return Verdict(chart, REASON_SONG, seconds, measured)
+                        return Verdict(chart, REASON_SONG, seconds)
                 except CheckFailure as error:
-                    failure = failure or error.reason
-            return Verdict(chart, measured=measured, failure=failure)
+                    return Verdict(chart, failure=error.reason)
+            return Verdict(chart)
 
 
 def format_seconds(seconds: float) -> str:
@@ -421,27 +353,6 @@ async def delete(database: Database, targets: list[Verdict]) -> tuple[int, int]:
     return deleted, skipped
 
 
-async def store_measured(database: Database, verdicts: list[Verdict]) -> int:
-    """Store chart lengths measured for charts that are kept.
-
-    Args:
-        database: Open database pool.
-        verdicts: Scan results.
-
-    Returns:
-        int: Charts given a measured length.
-    """
-    rows = [
-        (v.chart.chart_id, v.measured, v.chart.chart_hash)
-        for v in verdicts
-        if v.measured is not None and v.reason is None and v.chart.chart_hash is not None
-    ]
-    if rows:
-        async with database.connection() as connection:
-            await connection.executemany(STORE_SECONDS_QUERY, rows)
-    return len(rows)
-
-
 async def run(args: argparse.Namespace) -> None:
     """Find charts breaking the length rules and optionally delete them.
 
@@ -454,13 +365,7 @@ async def run(args: argparse.Namespace) -> None:
     await database.open(small_pool(config.database))
     storage = Storage(config.storage)
     await storage.open()
-    scan = Scan(
-        storage,
-        constants,
-        config.charts.max_decompressed_size,
-        config.charts.conversion_memory_limit,
-        args.concurrency,
-    )
+    scan = Scan(storage, constants, args.concurrency)
     try:
         charts = await load_charts(database)
         print(f"Checking {len(charts)} chart(s)...")
@@ -481,9 +386,6 @@ async def run(args: argparse.Namespace) -> None:
             print(f"Deleted {deleted} chart(s), skipped {skipped} that changed meanwhile.")
         elif targets:
             print("Aborted, nothing was deleted.")
-        stored = await store_measured(database, verdicts)
-        if stored:
-            print(f"Stored the measured length of {stored} chart(s).")
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as error:
         raise SystemExit(f"database error: {error!r}") from None
     finally:

@@ -112,7 +112,7 @@ class ChartRow(BaseModel):
         published_at: First publish time.
         scheduled_publish: Scheduled publish time.
         deleted_at: Time the chart was soft-deleted.
-        chart_seconds: Time of the last note in seconds, None until measured.
+        chart_seconds: Time of the last note in seconds.
         liked: Whether the viewer liked the chart, when a viewer is known.
     """
 
@@ -144,7 +144,7 @@ class ChartRow(BaseModel):
     published_at: datetime | None = None
     scheduled_publish: datetime | None = None
     deleted_at: datetime | None = None
-    chart_seconds: float | None = None
+    chart_seconds: float
     liked: bool | None = None
 
     @property
@@ -594,28 +594,6 @@ async def create_chart(
     )
 
 
-async def set_chart_seconds(
-    connection: Connection, chart_id: str, seconds: float, chart_file_hash: str
-) -> None:
-    """Store how long a chart's notes last unless its chart file changed or it's already stored.
-
-    Args:
-        connection: Database connection.
-        chart_id: Chart id.
-        seconds: Time of the last note in seconds.
-        chart_file_hash: Hash of the level data that was measured.
-    """
-    await connection.execute(
-        """
-        UPDATE charts SET chart_seconds = $2
-        WHERE id = $1 AND chart_file_hash = $3 AND chart_seconds IS NULL
-        """,
-        chart_id,
-        seconds,
-        chart_file_hash,
-    )
-
-
 async def update_chart(connection: Connection, chart_id: str, values: dict[str, Any]) -> None:
     """Update chart columns and bump updated_at.
 
@@ -911,12 +889,12 @@ class PublishState(BaseModel):
     Attributes:
         status: Visibility.
         scheduled_publish: When the chart goes public, None when it isn't scheduled.
-        chart_seconds: Time of the last note in seconds, None when not measured yet.
+        chart_seconds: Time of the last note in seconds.
     """
 
     status: ChartStatus
     scheduled_publish: datetime | None
-    chart_seconds: float | None
+    chart_seconds: float
 
 
 async def lock_publish_state(connection: Connection, chart_id: str) -> PublishState | None:
@@ -989,7 +967,7 @@ async def publish_due_charts(
               AND scheduled_publish <= CURRENT_TIMESTAMP
               AND status <> 'PUBLIC'
               AND deleted_at IS NULL
-              AND (chart_seconds IS NULL OR chart_seconds >= $2)
+              AND chart_seconds >= $2
             ORDER BY scheduled_publish
             LIMIT $1
             FOR UPDATE SKIP LOCKED

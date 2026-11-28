@@ -15,7 +15,7 @@ from app.context import AppContext, get_context
 from app.database import accounts as accounts_db
 from app.database import charts as charts_db
 from app.database import leaderboards as leaderboards_db
-from app.database.charts import ChartFilters, ChartRow, SortBy
+from app.database.charts import ChartFilters, SortBy
 from app.errors import ApiError, bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
 from app.services import audio, chart_files, conversion_runner, purge, staff_log
@@ -1051,41 +1051,15 @@ def _acting_as_staff(access: ChartAccess) -> bool:
     return not access.has_chart_permission("visibility")
 
 
-async def _chart_seconds(
-    context: AppContext, chart: ChartRow, disconnected: conversion_runner.DisconnectCheck
-) -> float | None:
-    """Get how long a chart's notes last, measuring and storing it for older charts.
-
-    Args:
-        context: App context.
-        chart: Chart row.
-        disconnected: Tells whether the client went away, to stop measuring.
-
-    Returns:
-        float | None: Time of the last note in seconds, or None when the chart file is missing.
-    """
-    if chart.chart_seconds is not None:
-        return chart.chart_seconds
-    stored = await context.storage.get(present.chart_file_key(chart, chart.chart_file_hash))
-    if stored is None:
-        return None
-    converted = await conversion_runner.convert_chart(context, stored[0], disconnected)
-    async with context.database.connection() as connection:
-        await charts_db.set_chart_seconds(
-            connection, chart.id, converted.seconds, chart.chart_file_hash
-        )
-    return converted.seconds
-
-
-def require_public_length(context: AppContext, seconds: float | None) -> None:
+def require_public_length(context: AppContext, seconds: float) -> None:
     """Reject a chart too short to be public.
 
     Args:
         context: App context.
-        seconds: Time of the last note in seconds, None when unknown.
+        seconds: Time of the last note in seconds.
     """
     minimum = context.constants.charts.min_public_chart_seconds
-    if seconds is not None and seconds < minimum:
+    if seconds < minimum:
         raise conflict("error.chart.too_short", seconds=round(seconds, 2), min_seconds=minimum)
 
 
@@ -1094,7 +1068,6 @@ async def _check_public_rules(
     principal: Principal,
     access: ChartAccess,
     force: bool,
-    disconnected: conversion_runner.DisconnectCheck,
 ) -> bool:
     """Require a long enough chart and a preview before a chart goes or is scheduled public.
 
@@ -1103,12 +1076,11 @@ async def _check_public_rules(
         principal: The caller.
         access: Chart access.
         force: Whether the caller asked to skip the preview rule; the length rule can't be skipped.
-        disconnected: Tells whether the client went away, to stop measuring an older chart.
 
     Returns:
         bool: Whether a missing preview was skipped by force.
     """
-    require_public_length(context, await _chart_seconds(context, access.chart, disconnected))
+    require_public_length(context, access.chart.chart_seconds)
     if access.chart.preview_file_hash is not None:
         return False
     if not force:
@@ -1121,7 +1093,6 @@ async def _check_public_rules(
 async def set_visibility(
     chart_id: str,
     body: VisibilityBody,
-    request: Request,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(scope="chart:visibility", banned=False))],
 ) -> VisibilityChange:
@@ -1130,7 +1101,6 @@ async def set_visibility(
     Args:
         chart_id: Chart id.
         body: New visibility.
-        request: The request, to stop measuring an older chart when the client leaves.
         context: App context.
         principal: The caller.
 
@@ -1144,7 +1114,7 @@ async def set_visibility(
     publish_at = as_utc(body.publish_at) if reschedule and body.publish_at else None
     forced = (
         (body.status == "PUBLIC" and access.chart.status != "PUBLIC") or publish_at is not None
-    ) and await _check_public_rules(context, principal, access, body.force, request.is_disconnected)
+    ) and await _check_public_rules(context, principal, access, body.force)
     schedule: tuple[datetime | None, datetime | None] | None = None
     async with context.database.transaction() as connection:
         state = await charts_db.lock_publish_state(connection, chart_id)
@@ -1252,7 +1222,6 @@ async def get_schedule(
 async def set_schedule(
     chart_id: str,
     body: ScheduleBody,
-    request: Request,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(scope="chart:visibility", banned=False))],
 ) -> Response:
@@ -1261,7 +1230,6 @@ async def set_schedule(
     Args:
         chart_id: Chart id.
         body: Publish time.
-        request: The request, to stop measuring an older chart when the client leaves.
         context: App context.
         principal: The caller.
 
@@ -1271,9 +1239,7 @@ async def set_schedule(
     access = await _visibility_access(context, principal, chart_id)
     if access.chart.status == "PUBLIC":
         raise bad_request("error.chart.already_public")
-    forced = await _check_public_rules(
-        context, principal, access, body.force, request.is_disconnected
-    )
+    forced = await _check_public_rules(context, principal, access, body.force)
     publish_at = as_utc(body.publish_at)
     async with context.database.transaction() as connection:
         state = await charts_db.lock_publish_state(connection, chart_id)

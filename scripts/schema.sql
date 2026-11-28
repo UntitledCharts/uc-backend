@@ -244,7 +244,7 @@ CREATE TABLE charts (
     scheduled_publish timestamp with time zone,
     deleted_at timestamp with time zone,
     credit_search text DEFAULT ''::text NOT NULL,
-    chart_seconds double precision
+    chart_seconds double precision NOT NULL
 );
 
 CREATE TABLE comments (
