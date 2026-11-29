@@ -1157,27 +1157,29 @@ async def edit_chart(
             new_hashes.get(column, current[column]) != current[column]
             for column in ("chart_file_hash", "music_file_hash")
         )
-        revision_changes = revision_changes_of(
-            chart,
-            {column: value for column, value in values.items() if column in REVISION_FILES}
-            if staff_edit
-            else values,
-        )
-        staff_changes = {
-            column: (getattr(chart, attribute), values[column])
-            for column, attribute in METADATA_COLUMNS.items()
-            if staff_edit and column in values and values[column] != getattr(chart, attribute)
-        }
         async with context.database.transaction() as connection:
-            if chart_seconds is not None or clears_difficulty:
-                state = await charts_db.lock_publish_state(connection, chart.id)
-                if state is not None and (
-                    state.status == "PUBLIC" or state.scheduled_publish is not None
-                ):
-                    if clears_difficulty:
-                        raise conflict("error.chart.difficulty_required")
-                    if chart_seconds is not None:
-                        require_public_length(context, chart_seconds)
+            state = await charts_db.lock_publish_state(connection, chart.id)
+            locked = await charts_db.get_chart(connection, chart.id)
+            if state is None or locked is None:
+                raise not_found("error.chart.not_found")
+            if (chart_seconds is not None or clears_difficulty) and (
+                state.status == "PUBLIC" or state.scheduled_publish is not None
+            ):
+                if clears_difficulty:
+                    raise conflict("error.chart.difficulty_required")
+                if chart_seconds is not None:
+                    require_public_length(context, chart_seconds)
+            revision_changes = revision_changes_of(
+                locked,
+                {column: value for column, value in values.items() if column in REVISION_FILES}
+                if staff_edit
+                else values,
+            )
+            staff_changes = {
+                column: (getattr(locked, attribute), values[column])
+                for column, attribute in METADATA_COLUMNS.items()
+                if staff_edit and column in values and values[column] != getattr(locked, attribute)
+            }
             await charts_db.update_chart(connection, chart.id, values)
             if gameplay_changed:
                 await leaderboards_db.delete_chart_records(connection, chart.id)

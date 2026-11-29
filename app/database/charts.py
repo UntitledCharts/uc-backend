@@ -934,7 +934,7 @@ class PublishState(BaseModel):
 
 
 async def lock_publish_state(connection: Connection, chart_id: str) -> PublishState | None:
-    """Keep a chart's visibility and chart file from changing until the transaction ends.
+    """Lock a chart's row until the transaction ends, reading what decides whether it may go public.
 
     Args:
         connection: Database connection inside a transaction.
