@@ -1080,14 +1080,16 @@ async def edit_chart(
     try:
         new_files: dict[str, tuple[bytes, str]] = {}
         chart_seconds: float | None = None
-        automatic = automatic_part(chart.tags)
+        converted_tags: list[str] | None = None
         if "chart" in raw_files:
             converted = await convert(context, request, raw_files["chart"])
             if chart.status == "PUBLIC" or chart.scheduled_publish is not None:
                 require_public_length(context, converted.seconds)
             new_files["chart_file_hash"] = (converted.level_data, "application/gzip")
             chart_seconds = converted.seconds
-            automatic = chart_automatic_tags(context, converted.seconds, converted.dynamic_stages)
+            converted_tags = chart_automatic_tags(
+                context, converted.seconds, converted.dynamic_stages
+            )
         if "jacket" in raw_files:
             jacket = await process_jacket(context, raw_files["jacket"])
             new_files["jacket_file_hash"] = (jacket.jacket, "image/png")
@@ -1143,9 +1145,6 @@ async def edit_chart(
             values["description"] = (
                 edit.description if edit.description and edit.description.strip() else None
             )
-        tags = combine(manual_part(chart.tags) if chosen_tags is None else chosen_tags, automatic)
-        if tags != chart.tags:
-            values["tags"] = tags
         if "custom_tags" in sent:
             values["custom_tags"] = edit.custom_tags or []
         if chart_seconds is not None:
@@ -1162,6 +1161,12 @@ async def edit_chart(
             locked = await charts_db.get_chart(connection, chart.id)
             if state is None or locked is None:
                 raise not_found("error.chart.not_found")
+            tags = combine(
+                manual_part(locked.tags) if chosen_tags is None else chosen_tags,
+                automatic_part(locked.tags) if converted_tags is None else converted_tags,
+            )
+            if tags != locked.tags:
+                values["tags"] = tags
             if (chart_seconds is not None or clears_difficulty) and (
                 state.status == "PUBLIC" or state.scheduled_publish is not None
             ):
