@@ -107,6 +107,67 @@ def _note_changes_stage(values: dict[str, float]) -> bool:
     return values.get("segmentLayer", 0) not in NOTE_GUIDE_LAYERS
 
 
+def _field(entity: dict[str, Any], name: str, key: str) -> Any:
+    """Read one data field of an entity.
+
+    Args:
+        entity: A level data entity.
+        name: Field name.
+        key: ``value`` or ``ref``.
+
+    Returns:
+        Any: The field's value or reference, None when it's left out.
+    """
+    data = entity.get("data")
+    if isinstance(data, list):
+        for field in data:
+            if isinstance(field, dict) and field.get("name") == name:
+                return field.get(key)
+    return None
+
+
+def _mask_beats(stage: dict[str, Any], named: dict[str, dict[str, Any]]) -> list[float]:
+    """Collect a stage's mask change beats by following its event chain, as the engine does.
+
+    Args:
+        stage: A Stage entity.
+        named: Entities by name.
+
+    Returns:
+        list[float]: The beats, empty when the stage has no mask changes.
+    """
+    beats: list[float] = []
+    seen: set[str] = set()
+    ref = _field(stage, "firstMaskChange", "ref")
+    while isinstance(ref, str) and ref in named and ref not in seen:
+        seen.add(ref)
+        beats.append(_values(named[ref]).get("#BEAT", 0))
+        ref = _field(named[ref], "next", "ref")
+    return beats
+
+
+def _hides_stage(
+    from_start: bool, until_end: bool, mask_beats: list[float], last_note_beat: float
+) -> bool:
+    """Check whether a stage goes undrawn for part of the level, as the engine draws it.
+
+    Without ``fromStart`` a stage is drawn from its first mask change, and without ``untilEnd``
+    until its last one, so it is missing before or after them.
+
+    Args:
+        from_start: The stage's ``fromStart``, false when left out like the engine reads it.
+        until_end: The stage's ``untilEnd``, false when left out.
+        mask_beats: Beats of the stage's mask changes.
+        last_note_beat: Beat of the level's last note.
+
+    Returns:
+        bool: True when the stage is missing at the level start or before the last note.
+    """
+    if not from_start and (not mask_beats or min(mask_beats) > EPSILON):
+        return True
+    return not until_end and (not mask_beats or max(mask_beats) < last_note_beat - EPSILON)
+
+
 def uses_dynamic_stages(level_data: Any) -> bool:
     """Check whether next_sekai level data uses dynamic stage features.
 
@@ -114,23 +175,43 @@ def uses_dynamic_stages(level_data: Any) -> bool:
         level_data: Parsed level data.
 
     Returns:
-        bool: True when a camera or stage event changes something, or a note uses a dynamic stage
-            field. A note's ``stage`` reference alone doesn't count.
+        bool: True when a camera or stage event changes something, a note uses a dynamic stage
+            field, or a stage goes undrawn for part of the level. A note's ``stage`` reference
+            alone doesn't count.
     """
     if not isinstance(level_data, dict):
         return False
     entities = level_data.get("entities")
     if not isinstance(entities, list):
         return False
+    stages: list[dict[str, Any]] = []
+    named: dict[str, dict[str, Any]] = {}
+    last_note_beat = 0.0
     for entity in entities:
         if not isinstance(entity, dict):
             continue
+        name = entity.get("name")
+        if isinstance(name, str):
+            named[name] = entity
         archetype = entity.get("archetype")
         if not isinstance(archetype, str):
             continue
         if archetype in UNCHANGED_EVENTS:
             if _event_changes_stage(archetype, _values(entity)):
                 return True
-        elif archetype.endswith("Note") and _note_changes_stage(_values(entity)):
-            return True
-    return False
+        elif archetype == "Stage":
+            stages.append(entity)
+        elif archetype.endswith("Note"):
+            values = _values(entity)
+            if _note_changes_stage(values):
+                return True
+            last_note_beat = max(last_note_beat, values.get("#BEAT", 0))
+    return any(
+        _hides_stage(
+            bool(_field(stage, "fromStart", "value")),
+            bool(_field(stage, "untilEnd", "value")),
+            _mask_beats(stage, named),
+            last_note_beat,
+        )
+        for stage in stages
+    )
