@@ -8,6 +8,8 @@ from app.database.charts import ChartRow
 from app.database.comments import CommentRow
 from app.database.leaderboards import RecordRow
 from app.database.notifications import NotificationRow
+from app.database.reviews import ReviewRow, RevisionRow
+from app.database.visibility_changes import VisibilityChangeRow
 from app.models import schemas
 from app.services.discord_bot import ChartSummary
 from app.services.storage import Storage
@@ -64,6 +66,7 @@ def account_badges(
             badge=badge,
             level=level,
             image=badge_image(storage, badge, level),
+            name_key=BADGES[badge].name_key,
             description_key=BADGES[badge].description_key,
         )
         for badge, level in sorted(levels.items(), key=lambda item: display_order(item[0]))
@@ -205,13 +208,16 @@ def chart_files(chart: ChartRow, storage: Storage) -> schemas.ChartFiles:
     )
 
 
-def chart(row: ChartRow, storage: Storage, show_deleted: bool = False) -> schemas.Chart:
+def chart(
+    row: ChartRow, storage: Storage, show_deleted: bool = False, show_notice: bool = False
+) -> schemas.Chart:
     """Build a chart.
 
     Args:
         row: Chart row.
         storage: Storage client.
         show_deleted: Whether to include the soft-deletion time.
+        show_notice: Whether to include the moderator notice.
 
     Returns:
         schemas.Chart: The chart.
@@ -222,9 +228,13 @@ def chart(row: ChartRow, storage: Storage, show_deleted: bool = False) -> schema
         artists=row.artists,
         description=row.description,
         tags=row.tags,
+        custom_tags=row.custom_tags,
+        revision=row.revision,
+        difficulty=row.difficulty,
+        notice=row.notice if show_notice else None,
         rating=row.rating,
         status=row.status,
-        staff_pick=row.staff_pick,
+        chart_tier=row.chart_tier,
         owner=schemas.AccountSummary(
             id=row.author, handle=row.author_handle, username=row.author_username
         ),
@@ -380,6 +390,83 @@ def page_count(total: int, page_size: int) -> int:
         int: Page count.
     """
     return (total + page_size - 1) // page_size if page_size > 0 else 0
+
+
+def chart_review(row: ReviewRow) -> schemas.ChartReview:
+    """Build a chart review.
+
+    Args:
+        row: Review row.
+
+    Returns:
+        schemas.ChartReview: The review.
+    """
+    return schemas.ChartReview(
+        reviewer=schemas.AccountSummary(
+            id=row.reviewer_id, handle=row.reviewer_handle, username=row.reviewer_username
+        ),
+        note=row.note,
+        created_at=row.created_at,
+    )
+
+
+def visibility_change(row: VisibilityChangeRow) -> schemas.ChartVisibilityChange:
+    """Build a visibility change.
+
+    Args:
+        row: Visibility change row.
+
+    Returns:
+        schemas.ChartVisibilityChange: The change.
+    """
+    actor = None
+    if row.actor_id and row.actor_handle is not None and row.actor_username is not None:
+        actor = schemas.AccountSummary(
+            id=row.actor_id, handle=row.actor_handle, username=row.actor_username
+        )
+    return schemas.ChartVisibilityChange(
+        kind=row.kind,
+        previous_status=row.previous_status,
+        status=row.status,
+        previous_publish_at=row.previous_publish_at,
+        publish_at=row.publish_at,
+        actor=actor,
+        via_admin_key=row.via_admin_key,
+        by_staff=row.by_staff,
+        notice=row.notice,
+        created_at=row.created_at,
+    )
+
+
+def chart_revisions(
+    revisions: list[RevisionRow], reviews: list[ReviewRow], changes: list[VisibilityChangeRow]
+) -> list[schemas.ChartRevision]:
+    """Build a chart's revisions with their reviews and visibility changes.
+
+    Args:
+        revisions: Revision rows, newest first.
+        reviews: Review rows of the chart.
+        changes: Visibility change rows of the chart, oldest first.
+
+    Returns:
+        list[schemas.ChartRevision]: The revisions, newest first.
+    """
+    by_revision: dict[int, list[schemas.ChartReview]] = {}
+    for review in reviews:
+        by_revision.setdefault(review.revision, []).append(chart_review(review))
+    changes_by_revision: dict[int, list[schemas.ChartVisibilityChange]] = {}
+    for change in changes:
+        changes_by_revision.setdefault(change.revision, []).append(visibility_change(change))
+    return [
+        schemas.ChartRevision(
+            revision=revision.revision,
+            changes=revision.changes,
+            created_at=revision.created_at,
+            reviews=by_revision.get(revision.revision, []),
+            visibility_changes=changes_by_revision.get(revision.revision, []),
+        )
+        for revision in revisions
+    ]
 
 
 def discord_chart(row: ChartRow, storage: Storage) -> ChartSummary:

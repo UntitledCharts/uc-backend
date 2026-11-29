@@ -139,6 +139,7 @@ class DiscordChannelsConfig(_Section):
         new_uploads: Channel for new uploads.
         comments: Channel for new comments.
         staff_actions: Channel for staff actions.
+        reviews: Channel for chart reviews.
     """
 
     staff_pick: str
@@ -147,6 +148,7 @@ class DiscordChannelsConfig(_Section):
     new_uploads: str
     comments: str
     staff_actions: str
+    reviews: str
 
 
 class DiscordConfig(_Section):
@@ -314,6 +316,8 @@ class ChartConstants(_Section):
         recent_opened_levels_kept: Opened chart ratings remembered per account.
         profile_top_charts: Charts shown on a profile.
         min_public_chart_seconds: Earliest last-note time a chart needs to go public.
+        long_chart_seconds: Charts with their last note later than this get the long tag.
+        short_chart_seconds: Charts with their last note earlier than this get the short tag.
     """
 
     page_size: int
@@ -323,6 +327,8 @@ class ChartConstants(_Section):
     recent_opened_levels_kept: int
     profile_top_charts: int
     min_public_chart_seconds: float = Field(ge=0)
+    long_chart_seconds: float = Field(gt=0)
+    short_chart_seconds: float = Field(gt=0)
 
 
 class AudioConstants(_Section):
@@ -335,6 +341,7 @@ class AudioConstants(_Section):
         default_bitrate: Bitrate used when the average can't be read.
         max_bitrate: Highest bitrate stored; anything above is re-encoded down.
         min_music_seconds: Shortest song accepted, in seconds.
+        max_preview_seconds: Longest preview accepted, in seconds.
         probe_timeout_seconds: ffprobe timeout.
         encode_timeout_seconds: ffmpeg timeout.
     """
@@ -345,6 +352,7 @@ class AudioConstants(_Section):
     default_bitrate: int
     max_bitrate: int
     min_music_seconds: float = Field(ge=0)
+    max_preview_seconds: float = Field(gt=0)
     probe_timeout_seconds: int
     encode_timeout_seconds: int
 

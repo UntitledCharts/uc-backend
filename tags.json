@@ -1,0 +1,15 @@
+[
+  {"tag": "multi_finger", "name_key": "tags.multi_finger.name", "description_key": "tags.multi_finger.description", "exclusive_with": ["fingers_3", "fingers_4", "fingers_5", "fingers_6_plus"]},
+  {"tag": "epilepsy_warning", "name_key": "tags.epilepsy_warning.name", "description_key": "tags.epilepsy_warning.description", "warning": true, "sonolus_server_translation": "#EPILEPSY"},
+  {"tag": "fingers_3", "name_key": "tags.fingers_3.name", "description_key": "tags.fingers_3.description", "exclusive_with": ["multi_finger", "fingers_4", "fingers_5", "fingers_6_plus"]},
+  {"tag": "fingers_4", "name_key": "tags.fingers_4.name", "description_key": "tags.fingers_4.description", "exclusive_with": ["multi_finger", "fingers_3", "fingers_5", "fingers_6_plus"]},
+  {"tag": "fingers_5", "name_key": "tags.fingers_5.name", "description_key": "tags.fingers_5.description", "exclusive_with": ["multi_finger", "fingers_3", "fingers_4", "fingers_6_plus"]},
+  {"tag": "fingers_6_plus", "name_key": "tags.fingers_6_plus.name", "description_key": "tags.fingers_6_plus.description", "exclusive_with": ["multi_finger", "fingers_3", "fingers_4", "fingers_5"]},
+  {"tag": "gimmick", "name_key": "tags.gimmick.name", "description_key": "tags.gimmick.description", "sonolus_server_translation": "#GIMMICK"},
+  {"tag": "showcase", "name_key": "tags.showcase.name", "description_key": "tags.showcase.description"},
+  {"tag": "stamina", "name_key": "tags.stamina.name", "description_key": "tags.stamina.description"},
+  {"tag": "crosshand", "name_key": "tags.crosshand.name", "description_key": "tags.crosshand.description", "sonolus_server_translation": "#CROSS_HAND"},
+  {"tag": "long", "name_key": "tags.long.name", "description_key": "tags.long.description", "manual": false},
+  {"tag": "short", "name_key": "tags.short.name", "description_key": "tags.short.description", "manual": false},
+  {"tag": "dynamic_stages", "name_key": "tags.dynamic_stages.name", "description_key": "tags.dynamic_stages.description", "manual": false}
+]

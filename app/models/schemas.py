@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
+from app.difficulties import Difficulty
+
 ItemT = TypeVar("ItemT")
 
 
@@ -108,12 +110,14 @@ class AccountBadge(Schema):
         badge: Badge name.
         level: Badge level.
         image: Image URL of the badge at this level.
+        name_key: Localization key of the badge name.
         description_key: Localization key of the badge description.
     """
 
     badge: str
     level: int
     image: str
+    name_key: str
     description_key: str
 
 
@@ -129,21 +133,110 @@ class BadgeLevel(Schema):
     image: str
 
 
+class OfficialTagInfo(Schema):
+    """A tag charts can be given from the official list.
+
+    Attributes:
+        tag: The tag as stored on charts and used in tag queries.
+        name_key: Localization key of the tag's display name.
+        description_key: Localization key of the tag's description.
+        manual: Whether owners and staff choose it; otherwise only the server sets it.
+        warning: Whether it's shown as a warning, right after the difficulty.
+        exclusive_with: Tags a chart can't have together with this one.
+        sonolus_server_translation: Sonolus's own text for the name, such as ``#GIMMICK``, for the
+            Sonolus server to show as is; None without one.
+    """
+
+    tag: str
+    name_key: str
+    description_key: str
+    manual: bool
+    warning: bool
+    exclusive_with: list[str]
+    sonolus_server_translation: str | None = None
+
+
+class ChartReview(Schema):
+    """A reviewer's review of one chart revision.
+
+    Attributes:
+        reviewer: The reviewing account.
+        note: The reviewer's note, None without one.
+        created_at: When the review was added or last replaced.
+    """
+
+    reviewer: AccountSummary
+    note: str | None = None
+    created_at: datetime
+
+
+class ChartVisibilityChange(Schema):
+    """One change to a chart's visibility or scheduled publish.
+
+    Attributes:
+        kind: ``status`` for a visibility change, ``schedule`` for a scheduled publish set, moved
+            or cancelled, ``scheduled_publish`` when the schedule made the chart public.
+        previous_status: Visibility before a status change.
+        status: Visibility after a status change.
+        previous_publish_at: Scheduled publish time before a schedule change.
+        publish_at: Scheduled publish time after a schedule change, None when cancelled.
+        actor: Account that made it, None for the admin key, the schedule or a deleted account.
+        via_admin_key: Whether the admin key made it.
+        by_staff: Whether staff made it through staff power.
+        notice: Moderator notice written with it, None without one.
+        created_at: When it happened.
+    """
+
+    kind: Literal["status", "schedule", "scheduled_publish"]
+    previous_status: str | None = None
+    status: str | None = None
+    previous_publish_at: datetime | None = None
+    publish_at: datetime | None = None
+    actor: AccountSummary | None = None
+    via_admin_key: bool
+    by_staff: bool
+    notice: str | None = None
+    created_at: datetime
+
+
+class ChartRevision(Schema):
+    """One revision of a chart with its reviews and visibility changes.
+
+    Attributes:
+        revision: Revision number, from 1 at upload.
+        changes: What changed since the previous revision, empty for the upload: any of rating,
+            difficulty, tags, title, artists, chart, audio, preview, jacket and background.
+        created_at: When the revision started.
+        reviews: Reviews of this revision, oldest first.
+        visibility_changes: Visibility and schedule changes made while this revision was current,
+            oldest first.
+    """
+
+    revision: int
+    changes: list[str]
+    created_at: datetime
+    reviews: list[ChartReview]
+    visibility_changes: list[ChartVisibilityChange]
+
+
 class BadgeInfo(Schema):
     """A badge accounts can be given.
 
     Attributes:
         badge: Badge name.
         max_level: Highest level it can be granted at.
+        name_key: Localization key of the badge name.
         description_key: Localization key of the badge description.
-        automatic: Whether staff permissions give it instead of a grant.
+        kind: ``automatic`` when staff permissions give it, ``script`` when only a server
+            script grants it, ``grantable`` when badge.manage holders can grant it.
         levels: Every level with its image.
     """
 
     badge: str
     max_level: int
+    name_key: str
     description_key: str
-    automatic: bool
+    kind: Literal["automatic", "script", "grantable"]
     levels: list[BadgeLevel]
 
 
@@ -217,10 +310,15 @@ class Chart(Schema):
         title: Title.
         artists: Artists.
         description: Description.
-        tags: Tags.
+        tags: Official tags.
+        custom_tags: The owner's own tags, searched like the description.
+        revision: Current revision number, from 1 at upload.
+        difficulty: Difficulty name, None when not chosen yet.
+        notice: Moderator notice to review before going public; only the owner, collaborators who
+            manage visibility, staff who see hidden charts and staff who can write notices get it.
         rating: Difficulty rating.
         status: Visibility.
-        staff_pick: Whether staff picked it.
+        chart_tier: Staff tier: 0 not picked, 1 staff pick.
         owner: Owning account.
         charter: Free-text charter name.
         like_count: Likes.
@@ -240,9 +338,13 @@ class Chart(Schema):
     artists: str | None = None
     description: str | None = None
     tags: list[str]
+    custom_tags: list[str]
+    revision: int
+    difficulty: Difficulty | None = None
+    notice: str | None = None
     rating: Number
     status: Literal["PUBLIC", "UNLISTED", "PRIVATE"]
-    staff_pick: bool
+    chart_tier: int
     owner: AccountSummary
     charter: str
     like_count: int
@@ -441,6 +543,18 @@ class GlobalRecord(Schema):
 
     record: LeaderboardRecord
     chart: Chart
+
+
+class AccountComment(Schema):
+    """One of an account's comments with the chart it's on, for staff.
+
+    Attributes:
+        comment: The comment.
+        chart: The chart, None when it's gone.
+    """
+
+    comment: Comment
+    chart: Chart | None = None
 
 
 class Notification(Schema):
@@ -696,13 +810,42 @@ class PermissionGrant(Schema):
 
     Attributes:
         permission: Permission name.
-        granted_by: Granting account, None for the admin key.
-        granted_at: Grant time.
+        granted_by: Granting account, None for the admin key or when a role includes it.
+        granted_at: Grant time, None when a role includes it.
+        included_by: The granted role that includes it, None when it was granted itself; such a
+            permission can only go away with its role.
     """
 
     permission: str
     granted_by: str | None = None
-    granted_at: datetime
+    granted_at: datetime | None = None
+    included_by: str | None = None
+
+
+class PermissionInfo(Schema):
+    """A staff permission accounts can hold.
+
+    Attributes:
+        permission: Permission name.
+        description_key: Localization key of its description.
+        includes: Permissions a role includes, empty for a single permission.
+    """
+
+    permission: str
+    description_key: str
+    includes: list[str]
+
+
+class ElevatedAccount(Schema):
+    """An account holding staff permissions.
+
+    Attributes:
+        account: The account with its badges.
+        permissions: Permissions it was granted, roles not expanded.
+    """
+
+    account: TaggedAccount
+    permissions: list[str]
 
 
 class StaffAction(Schema):

@@ -48,6 +48,7 @@ discord:
     new_uploads: ""
     comments: ""
     staff_actions: ""
+    reviews: ""  # reviews added and removed from the review queue
 
 connections:
   discord:

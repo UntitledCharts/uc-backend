@@ -11,6 +11,7 @@ from app.database import accounts as accounts_db
 from app.database import charts as charts_db
 from app.database import leaderboards as leaderboards_db
 from app.database import promotions as promotions_db
+from app.errors import not_found
 from app.models import present, schemas
 from app.services import account_tags, promotion_targeting
 from app.services.chart_access import check_chart_id
@@ -91,6 +92,40 @@ async def recent_records(
     """
     async with context.database.connection() as connection:
         rows, total = await leaderboards_db.list_recent_public_records(connection, page, limit)
+    return schemas.Page[schemas.GlobalRecord](
+        items=await _global_records(context, principal, rows),
+        page=page,
+        page_count=present.page_count(total, limit),
+    )
+
+
+@router.get("/accounts/{account_id}/records", response_model=schemas.Page[schemas.GlobalRecord])
+async def account_records(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False))],
+    page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    limit: Annotated[int, Query(gt=0, le=10)] = 10,
+) -> schemas.Page[schemas.GlobalRecord]:
+    """List an account's records on every chart, newest first, as staff.
+
+    Args:
+        account_id: Account id.
+        context: App context.
+        principal: The caller.
+        page: Zero-based page.
+        limit: Records per page.
+
+    Returns:
+        schemas.Page[schemas.GlobalRecord]: The page.
+    """
+    principal.require_permission("leaderboard.delete")
+    async with context.database.connection() as connection:
+        if await accounts_db.get_account(connection, account_id) is None:
+            raise not_found("error.account.not_found")
+        rows, total = await leaderboards_db.list_account_records(
+            connection, account_id, page, limit
+        )
     return schemas.Page[schemas.GlobalRecord](
         items=await _global_records(context, principal, rows),
         page=page,

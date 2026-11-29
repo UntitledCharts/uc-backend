@@ -4,13 +4,21 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, Query, Response
 from pydantic import Field
 
-from app.auth.catalog import StaffPermission
-from app.badges import BADGES, GrantableBadge
+from app.auth.catalog import (
+    ALL_STAFF_PERMISSIONS,
+    ROLE_PERMISSIONS,
+    StaffPermission,
+    effective_permissions,
+    including_role,
+    permission_description_key,
+)
+from app.badges import BADGES
 from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
 from app.database import accounts as accounts_db
 from app.database import badges as badges_db
 from app.database import charts as charts_db
+from app.database import comments as comments_db
 from app.database import notifications as notifications_db
 from app.database import oauth as oauth_db
 from app.database import permissions as permissions_db
@@ -31,11 +39,11 @@ class BanRequest(schemas.Schema):
     """Ban options.
 
     Attributes:
-        delete: Also schedule the account and its content for deletion; False keeps a deletion
-            that is already pending.
+        delete: Also schedule the account and its content for deletion, which needs the
+            account.delete permission; False keeps a deletion that is already pending.
     """
 
-    delete: bool = True
+    delete: bool = False
 
 
 class BadgeGrant(schemas.Schema):
@@ -83,7 +91,7 @@ async def _target_account(connection: Connection, sonolus_id: str) -> AccountRow
 async def _check_staff_target(
     connection: Connection, principal: Principal, target: AccountRow
 ) -> None:
-    """Reject acting on yourself or on someone the caller doesn't outrank.
+    """Reject acting on yourself or on someone the caller doesn't strictly outrank.
 
     Args:
         connection: Database connection.
@@ -92,7 +100,9 @@ async def _check_staff_target(
     """
     if principal.sonolus_id == target.sonolus_id:
         raise bad_request("error.staff.self_target")
-    principal.require_outranks(await permissions_db.get_permissions(connection, target.sonolus_id))
+    principal.require_outranks(
+        await permissions_db.get_permissions(connection, target.sonolus_id), strict=True
+    )
 
 
 @router.get("/accounts/by-handle/{handle}", response_model=schemas.PublicAccount)
@@ -194,6 +204,56 @@ async def get_stats(
     )
 
 
+@router.get("/accounts/{account_id}/comments", response_model=schemas.Page[schemas.AccountComment])
+async def list_account_comments(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False))],
+    page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+) -> schemas.Page[schemas.AccountComment]:
+    """List an account's comments on every chart, newest first, deleted ones included, as staff.
+
+    Args:
+        account_id: Account id.
+        context: App context.
+        principal: The caller.
+        page: Zero-based page.
+
+    Returns:
+        schemas.Page[schemas.AccountComment]: The page.
+    """
+    principal.require_permission("comment.delete")
+    page_size = context.constants.comments.page_size
+    async with context.database.connection() as connection:
+        if await accounts_db.get_account(connection, account_id) is None:
+            raise not_found("error.account.not_found")
+        rows, total = await comments_db.list_account_comments(
+            connection, account_id, page, page_size
+        )
+        accounts = await accounts_db.get_accounts(connection, [account_id])
+        tags = await account_tags.load(connection, [account_id], context.storage)
+        charts = await charts_db.get_charts(
+            connection, list({row.chart_id for row in rows if row.chart_id})
+        )
+    return schemas.Page[schemas.AccountComment](
+        items=[
+            schemas.AccountComment(
+                comment=present.comment(
+                    row, principal.sonolus_id, True, accounts, tags, context.storage
+                ),
+                chart=(
+                    present.chart(charts[row.chart_id], context.storage, show_deleted=True)
+                    if row.chart_id in charts
+                    else None
+                ),
+            )
+            for row in rows
+        ],
+        page=page,
+        page_count=present.page_count(total, page_size),
+    )
+
+
 @router.put("/accounts/{account_id}/ban", status_code=204)
 async def ban_account(
     account_id: str,
@@ -213,6 +273,8 @@ async def ban_account(
         Response: Empty response.
     """
     principal.require_permission("account.ban")
+    if body.delete:
+        principal.require_permission("account.delete")
     async with context.database.transaction() as connection:
         target = await _target_account(connection, account_id)
         await _check_staff_target(connection, principal, target)
@@ -277,7 +339,7 @@ async def delete_account(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Delete an account and everything it stored, immediately.
+    """Delete an account and everything it stored right away, skipping the deletion grace period.
 
     Args:
         account_id: Account id.
@@ -287,7 +349,7 @@ async def delete_account(
     Returns:
         Response: Empty response.
     """
-    principal.require_permission("account.delete")
+    principal.require_permission("account.hard_delete")
     async with context.database.connection() as connection:
         target = await _target_account(connection, account_id)
         await _check_staff_target(connection, principal, target)
@@ -327,14 +389,23 @@ async def list_permissions(
     async with context.database.connection() as connection:
         await _target_account(connection, account_id)
         grants = await permissions_db.list_grants(connection, account_id)
-    return [
+    granted = {grant.permission for grant in grants}
+    items = [
         schemas.PermissionGrant(
             permission=grant.permission,
             granted_by=grant.granted_by,
             granted_at=grant.granted_at,
+            included_by=including_role(grant.permission, granted),
         )
         for grant in grants
     ]
+    items += [
+        schemas.PermissionGrant(
+            permission=permission, included_by=including_role(permission, granted)
+        )
+        for permission in effective_permissions(granted) - granted
+    ]
+    return sorted(items, key=lambda item: item.permission)
 
 
 @router.put("/accounts/{account_id}/permissions/{permission}", status_code=204)
@@ -383,7 +454,7 @@ async def revoke_permission(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Revoke a staff permission.
+    """Revoke a staff permission; one a granted role includes only goes away with that role.
 
     Args:
         account_id: Account id.
@@ -399,6 +470,12 @@ async def revoke_permission(
     async with context.database.transaction() as connection:
         target = await _target_account(connection, account_id)
         await _check_staff_target(connection, principal, target)
+        granted = {
+            grant.permission for grant in await permissions_db.list_grants(connection, account_id)
+        }
+        role = including_role(permission, granted)
+        if role is not None:
+            raise bad_request("error.staff.permission_included", role=role)
         if await permissions_db.revoke_permission(connection, account_id, permission):
             await staff_log.record(
                 context,
@@ -413,15 +490,76 @@ async def revoke_permission(
     return Response(status_code=204)
 
 
+def _require_grantable(badge: str) -> None:
+    """Reject badges staff can't grant through the API: automatic and script-only ones.
+
+    Args:
+        badge: Badge name.
+    """
+    definition = BADGES.get(badge)
+    if definition is None or definition.kind != "grantable":
+        raise bad_request("error.badge.not_grantable", badge=badge)
+
+
+@router.get("/permissions", response_model=list[schemas.PermissionInfo])
+async def list_permission_catalog() -> list[schemas.PermissionInfo]:
+    """List every staff permission with its description key, roles first.
+
+    Returns:
+        list[schemas.PermissionInfo]: The permissions.
+    """
+    roles = list(ROLE_PERMISSIONS)
+    singles = sorted(ALL_STAFF_PERMISSIONS - frozenset(roles))
+    return [
+        schemas.PermissionInfo(
+            permission=permission,
+            description_key=permission_description_key(permission),
+            includes=sorted(ROLE_PERMISSIONS.get(permission, frozenset())),
+        )
+        for permission in roles + singles
+    ]
+
+
+@router.get("/staff/accounts", response_model=list[schemas.ElevatedAccount])
+async def list_elevated_accounts(
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False))],
+) -> list[schemas.ElevatedAccount]:
+    """List every account holding staff permissions, by username.
+
+    Args:
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        list[schemas.ElevatedAccount]: The accounts with what they were granted.
+    """
+    principal.require_permission("staff.manage")
+    async with context.database.connection() as connection:
+        elevated = await permissions_db.list_elevated(connection)
+        ids = list(elevated)
+        accounts = await accounts_db.get_accounts(connection, ids)
+        tags = await account_tags.load(connection, ids, context.storage)
+    items = [
+        schemas.ElevatedAccount(
+            account=present.tagged_account(accounts[account_id], tags, context.storage),
+            permissions=elevated[account_id],
+        )
+        for account_id in ids
+        if account_id in accounts
+    ]
+    return sorted(items, key=lambda item: item.account.username.lower())
+
+
 @router.put("/accounts/{account_id}/badges/{badge}", status_code=204)
 async def grant_badge(
     account_id: str,
-    badge: GrantableBadge,
+    badge: str,
     body: BadgeGrant,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Give an account a badge, or change its level.
+    """Give an account a grantable badge, or change its level.
 
     Args:
         account_id: Account id.
@@ -433,7 +571,8 @@ async def grant_badge(
     Returns:
         Response: Empty response.
     """
-    principal.require_permission("staff.manage")
+    principal.require_permission("badge.manage")
+    _require_grantable(badge)
     max_level = BADGES[badge].max_level
     if not 1 <= body.level <= max_level:
         raise bad_request("error.badge.level_out_of_range", min=1, max=max_level)
@@ -460,11 +599,11 @@ async def grant_badge(
 @router.delete("/accounts/{account_id}/badges/{badge}", status_code=204)
 async def remove_badge(
     account_id: str,
-    badge: GrantableBadge,
+    badge: str,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Take a badge away from an account.
+    """Take a grantable badge away from an account.
 
     Args:
         account_id: Account id.
@@ -475,7 +614,8 @@ async def remove_badge(
     Returns:
         Response: Empty response.
     """
-    principal.require_permission("staff.manage")
+    principal.require_permission("badge.manage")
+    _require_grantable(badge)
     async with context.database.transaction() as connection:
         target = await _target_account(connection, account_id)
         await _check_staff_target(connection, principal, target)
@@ -564,7 +704,7 @@ async def list_staff_actions(
     Returns:
         schemas.Page[schemas.StaffAction]: The page.
     """
-    principal.require_permission("staff.manage")
+    principal.require_permission("staff.log")
     page_size = context.constants.staff_actions.page_size
     async with context.database.connection() as connection:
         rows, total = await staff_actions_db.list_actions(

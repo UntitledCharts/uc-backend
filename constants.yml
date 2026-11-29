@@ -20,6 +20,8 @@ text:
     tag: 20  # per tag
     account_description: 1000
     comment: 1500
+    review_note: 1000
+    notice: 1000  # moderator notice shown to the owner until the chart goes public
     notification_title: 200
     notification_content: 4000
   max_tags: 5
@@ -43,6 +45,8 @@ charts:
   recent_opened_levels_kept: 200  # opened chart ratings remembered for promotion targeting
   profile_top_charts: 5
   min_public_chart_seconds: 15  # public charts need their last note at least this many seconds in
+  long_chart_seconds: 180  # charts with their last note later than this get the long tag
+  short_chart_seconds: 60  # charts with their last note earlier than this get the short tag
 
 audio:
   vbr_probe_seconds: 10  # seconds sampled to detect VBR mp3
@@ -51,6 +55,7 @@ audio:
   default_bitrate: 192000  # 192 kbps when the average can't be read
   max_bitrate: 192000  # 192 kbps, music and previews above this are re-encoded down to it
   min_music_seconds: 20  # uploaded songs shorter than this are rejected (previews may be shorter)
+  max_preview_seconds: 40  # uploaded previews longer than this are rejected
   probe_timeout_seconds: 20
   encode_timeout_seconds: 60
 

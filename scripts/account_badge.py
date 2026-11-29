@@ -1,9 +1,8 @@
 import argparse
 import asyncio
 
-from typing import get_args
 
-from app.badges import BADGES, GrantableBadge
+from app.badges import BADGES, badges_of_kind
 from app.database import badges as badges_db
 from scripts._common import (
     account_label,
@@ -82,7 +81,7 @@ def main() -> None:
     add_constants_argument(parser)
     add_account_arguments(parser)
     change = parser.add_mutually_exclusive_group()
-    grantable = sorted(get_args(GrantableBadge))
+    grantable = badges_of_kind("script", "grantable")
     change.add_argument("--grant", choices=grantable, help="badge to give")
     change.add_argument("--remove", choices=grantable, help="badge to take away")
     parser.add_argument("--level", type=int, default=1, help="level of a given badge (default 1)")

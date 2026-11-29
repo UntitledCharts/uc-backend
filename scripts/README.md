@@ -46,6 +46,7 @@ New migration: add `migrations/NNNN_<slug>.sql`, update `schema.sql`, run `apply
 | `promotion_metrics` | Show promotion stats | `--id N` |
 | `delete_short_charts` *constants* | Soft-delete charts with songs under `audio.min_music_seconds` (any visibility) and public or scheduled charts under `charts.min_public_chart_seconds` (needs `ffprobe`) | `--apply`, `--yes`, `--concurrency N` |
 | `generate_missing_previews` | Cut 30 s previews for public/scheduled charts without one (needs `ffmpeg`) | `--apply`, `--workers N`, `--concurrency N`, `--batch-size N`, `--limit N`, `--show N` |
+| `apply_automatic_tags` *constants* | Give every chart its automatic tags: long and short from its stored length, dynamic stages from its level data | `--apply`, `--concurrency N` |
 | `oauth_app` | Manage OAuth apps | `create`, `regenerate`, `redirect-uris`, `delete`, `list` |
 
 Shared helpers live in `_common.py`.

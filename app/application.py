@@ -27,6 +27,7 @@ from app.routers import (
     oauth,
     og,
     sessions,
+    tags,
 )
 from app.services.conversion_runner import ConversionChildren
 from app.services.crypto import TokenCipher
@@ -34,6 +35,7 @@ from app.services.discord_bot import DiscordBot
 from app.services.storage import Storage
 from app.services.worker import worker_loop
 from app.settings import Config, Constants, load_config, load_constants
+from app.tags import official_tags
 
 CONFIG_ENV = "UC_BACKEND_CONFIG"
 CONSTANTS_ENV = "UC_BACKEND_CONSTANTS"
@@ -50,6 +52,7 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
         ASGIApp: The application.
     """
     Image.MAX_IMAGE_PIXELS = constants.images.max_pixels
+    official_tags()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -116,6 +119,7 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
         me,
         accounts,
         badges,
+        tags,
         charts,
         chart_social,
         global_routes,

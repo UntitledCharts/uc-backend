@@ -393,3 +393,36 @@ async def random_public_records(connection: Connection, count: int) -> list[Reco
         """,
         count,
     )
+
+
+async def list_account_records(
+    connection: Connection, account_id: str, page: int, page_size: int
+) -> tuple[list[RecordRow], int]:
+    """List an account's records on every chart, newest first.
+
+    Args:
+        connection: Database connection.
+        account_id: Submitter's Sonolus id.
+        page: Zero-based page.
+        page_size: Records per page.
+
+    Returns:
+        tuple[list[RecordRow], int]: The page and the total number of records.
+    """
+    total = await connection.fetchval(
+        "SELECT COUNT(*) FROM leaderboards WHERE submitter = $1", account_id
+    )
+    rows = await fetch_all(
+        connection,
+        RecordRow,
+        f"""
+        SELECT {RECORD_COLUMNS} FROM leaderboards l JOIN charts c ON c.id = l.chart_id
+        WHERE l.submitter = $1
+        ORDER BY l.created_at DESC, l.id DESC
+        LIMIT $2 OFFSET $3
+        """,
+        account_id,
+        page_size,
+        page * page_size,
+    )
+    return rows, int(total or 0)

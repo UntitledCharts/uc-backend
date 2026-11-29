@@ -164,7 +164,7 @@ CREATE TABLE account_permissions (
     permission text NOT NULL,
     granted_by text,
     granted_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT account_permissions_permission_check CHECK ((permission = ANY (ARRAY['chart.visibility'::text, 'chart.delete'::text, 'chart.restore'::text, 'chart.view_hidden'::text, 'chart.rerate'::text, 'chart.staff_pick'::text, 'comment.delete'::text, 'leaderboard.delete'::text, 'notification.send'::text, 'account.ban'::text, 'account.delete'::text, 'staff.manage'::text])))
+    CONSTRAINT account_permissions_permission_check CHECK ((permission = ANY (ARRAY['chart.visibility'::text, 'chart.delete'::text, 'chart.restore'::text, 'chart.hard_delete'::text, 'chart.view_hidden'::text, 'chart.tier'::text, 'chart.review'::text, 'chart.metadata'::text, 'comment.delete'::text, 'leaderboard.delete'::text, 'notification.send'::text, 'staff.log'::text, 'account.ban'::text, 'account.delete'::text, 'staff.manage'::text, 'badge.manage'::text, 'account.hard_delete'::text, 'role.mod'::text, 'role.admin'::text, 'role.superadmin'::text])))
 );
 
 CREATE TABLE account_settings (
@@ -216,6 +216,38 @@ CREATE TABLE chart_likes (
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
+CREATE TABLE chart_reviews (
+    chart_id text NOT NULL,
+    revision integer NOT NULL,
+    reviewer_id text NOT NULL,
+    note text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE chart_revisions (
+    chart_id text NOT NULL,
+    revision integer NOT NULL,
+    changes text[] DEFAULT '{}'::text[] NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE chart_visibility_changes (
+    id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+    chart_id text NOT NULL,
+    revision integer NOT NULL,
+    kind text NOT NULL,
+    previous_status text,
+    status text,
+    previous_publish_at timestamp with time zone,
+    publish_at timestamp with time zone,
+    actor_id text,
+    via_admin_key boolean DEFAULT false NOT NULL,
+    by_staff boolean DEFAULT false NOT NULL,
+    notice text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT chart_visibility_changes_kind_check CHECK ((kind = ANY (ARRAY['status'::text, 'schedule'::text, 'scheduled_publish'::text])))
+);
+
 CREATE TABLE charts (
     id text NOT NULL,
     rating numeric DEFAULT 1,
@@ -224,7 +256,7 @@ CREATE TABLE charts (
     description text,
     title text NOT NULL,
     artists text,
-    tags text[] DEFAULT '{}'::text[],
+    tags text[] DEFAULT '{}'::text[] NOT NULL,
     like_count bigint DEFAULT 0 NOT NULL,
     log_like_score double precision DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
@@ -237,14 +269,19 @@ CREATE TABLE charts (
     background_file_hash text,
     background_v1_file_hash text NOT NULL,
     background_v3_file_hash text NOT NULL,
-    staff_pick boolean DEFAULT false,
     sponsored_until timestamp without time zone,
     comment_count bigint DEFAULT 0 NOT NULL,
     published_at timestamp with time zone,
     scheduled_publish timestamp with time zone,
     deleted_at timestamp with time zone,
     credit_search text DEFAULT ''::text NOT NULL,
-    chart_seconds double precision NOT NULL
+    chart_seconds double precision NOT NULL,
+    custom_tags text[] DEFAULT '{}'::text[] NOT NULL,
+    revision integer DEFAULT 1 NOT NULL,
+    difficulty text,
+    chart_tier integer DEFAULT 0 NOT NULL,
+    notice text,
+    CONSTRAINT charts_difficulty_check CHECK ((difficulty = ANY (ARRAY['other'::text, 'append'::text, 'master'::text, 'expert'::text, 'hard'::text, 'normal'::text, 'easy'::text])))
 );
 
 CREATE TABLE comments (
@@ -489,6 +526,15 @@ ALTER TABLE ONLY chart_collaborators
 ALTER TABLE ONLY chart_likes
     ADD CONSTRAINT chart_likes_pkey PRIMARY KEY (chart_id, sonolus_id);
 
+ALTER TABLE ONLY chart_reviews
+    ADD CONSTRAINT chart_reviews_pkey PRIMARY KEY (chart_id, revision, reviewer_id);
+
+ALTER TABLE ONLY chart_revisions
+    ADD CONSTRAINT chart_revisions_pkey PRIMARY KEY (chart_id, revision);
+
+ALTER TABLE ONLY chart_visibility_changes
+    ADD CONSTRAINT chart_visibility_changes_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY charts
     ADD CONSTRAINT charts_pkey PRIMARY KEY (id);
 
@@ -564,6 +610,10 @@ CREATE INDEX idx_chart_likes_chart ON chart_likes USING btree (chart_id);
 CREATE INDEX idx_chart_likes_chart_created ON chart_likes USING btree (chart_id, created_at DESC);
 
 CREATE INDEX idx_chart_likes_user ON chart_likes USING btree (sonolus_id);
+
+CREATE INDEX idx_chart_reviews_reviewer ON chart_reviews USING btree (reviewer_id);
+
+CREATE INDEX idx_chart_visibility_changes_chart ON chart_visibility_changes USING btree (chart_id, created_at);
 
 CREATE INDEX idx_charts_artists_trgm ON charts USING gin (lower(artists) gin_trgm_ops);
 
@@ -698,6 +748,21 @@ ALTER TABLE ONLY chart_likes
 
 ALTER TABLE ONLY chart_likes
     ADD CONSTRAINT chart_likes_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_reviews
+    ADD CONSTRAINT chart_reviews_reviewer_id_fkey FOREIGN KEY (reviewer_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_reviews
+    ADD CONSTRAINT chart_reviews_revision_fkey FOREIGN KEY (chart_id, revision) REFERENCES chart_revisions(chart_id, revision) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_revisions
+    ADD CONSTRAINT chart_revisions_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_visibility_changes
+    ADD CONSTRAINT chart_visibility_changes_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES accounts(sonolus_id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY chart_visibility_changes
+    ADD CONSTRAINT chart_visibility_changes_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY charts
     ADD CONSTRAINT charts_author_fkey FOREIGN KEY (author) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;

@@ -5,15 +5,23 @@ StaffPermission = Literal[
     "chart.visibility",
     "chart.delete",
     "chart.restore",
+    "chart.hard_delete",
     "chart.view_hidden",
-    "chart.rerate",
-    "chart.staff_pick",
+    "chart.tier",
+    "chart.review",
+    "chart.metadata",
     "comment.delete",
     "leaderboard.delete",
     "notification.send",
+    "staff.log",
     "account.ban",
     "account.delete",
     "staff.manage",
+    "badge.manage",
+    "account.hard_delete",
+    "role.mod",
+    "role.admin",
+    "role.superadmin",
 ]
 
 MOD_PERMISSIONS: frozenset[str] = frozenset(
@@ -22,19 +30,86 @@ MOD_PERMISSIONS: frozenset[str] = frozenset(
         "chart.delete",
         "chart.restore",
         "chart.view_hidden",
-        "chart.rerate",
-        "chart.staff_pick",
+        "chart.tier",
+        "chart.review",
+        "chart.metadata",
         "comment.delete",
         "leaderboard.delete",
         "notification.send",
+        "staff.log",
     }
 )
 
 ADMIN_PERMISSIONS: frozenset[str] = MOD_PERMISSIONS | frozenset(
-    {"account.ban", "account.delete", "staff.manage"}
+    {"account.ban", "account.delete", "staff.manage", "badge.manage"}
 )
 
-ALL_STAFF_PERMISSIONS: frozenset[str] = ADMIN_PERMISSIONS
+SUPERADMIN_PERMISSIONS: frozenset[str] = frozenset({"chart.hard_delete", "account.hard_delete"})
+
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    "role.superadmin": ADMIN_PERMISSIONS | SUPERADMIN_PERMISSIONS | frozenset({"role.admin"}),
+    "role.admin": ADMIN_PERMISSIONS | frozenset({"role.mod"}),
+    "role.mod": MOD_PERMISSIONS,
+}
+
+ALL_STAFF_PERMISSIONS: frozenset[str] = (
+    ADMIN_PERMISSIONS | SUPERADMIN_PERMISSIONS | frozenset(ROLE_PERMISSIONS)
+)
+
+ADMIN_BADGE_PERMISSIONS: frozenset[str] = (
+    (ADMIN_PERMISSIONS - MOD_PERMISSIONS)
+    | SUPERADMIN_PERMISSIONS
+    | frozenset({"role.admin", "role.superadmin"})
+)
+
+
+def effective_permissions(permissions: Iterable[str]) -> frozenset[str]:
+    """Expand roles into the permissions they include.
+
+    Args:
+        permissions: Permissions granted to an account.
+
+    Returns:
+        frozenset[str]: The granted permissions plus everything their roles include.
+    """
+    held = set(permissions)
+    pending = [role for role in held if role in ROLE_PERMISSIONS]
+    while pending:
+        for included in ROLE_PERMISSIONS[pending.pop()]:
+            if included not in held:
+                held.add(included)
+                if included in ROLE_PERMISSIONS:
+                    pending.append(included)
+    return frozenset(held)
+
+
+def including_role(permission: str, granted: Iterable[str]) -> str | None:
+    """Find the granted role that includes a permission.
+
+    Args:
+        permission: The permission.
+        granted: Permissions granted to an account.
+
+    Returns:
+        str | None: The outermost granted role including it, None when no role does.
+    """
+    for role in ROLE_PERMISSIONS:
+        if role in granted and role != permission and permission in effective_permissions([role]):
+            return role
+    return None
+
+
+def permission_description_key(permission: str) -> str:
+    """Name the localization key of a permission's description.
+
+    Args:
+        permission: Permission name.
+
+    Returns:
+        str: The key; clients translate it.
+    """
+    return f"permissions.{permission.replace('.', '_')}"
+
 
 ChartPermission = Literal["read", "edit.files", "edit.metadata", "visibility", "credit", "manage"]
 

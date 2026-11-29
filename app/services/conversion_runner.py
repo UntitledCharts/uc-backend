@@ -489,10 +489,12 @@ class ConvertedChart:
     Attributes:
         level_data: Gzipped next_sekai level data.
         seconds: Time of the last note, in seconds.
+        dynamic_stages: Whether the chart uses dynamic stage features.
     """
 
     level_data: bytes
     seconds: float
+    dynamic_stages: bool
 
 
 def _level_data(outcome: ChildOutcome, settings: ChartsConfig) -> ConvertedChart:
@@ -503,7 +505,7 @@ def _level_data(outcome: ChildOutcome, settings: ChartsConfig) -> ConvertedChart
         settings: Chart processing settings.
 
     Returns:
-        ConvertedChart: Level data and chart length.
+        ConvertedChart: Level data, chart length and dynamic stage flag.
     """
     if outcome.timed_out:
         logger.warning("chart conversion killed after %s seconds", settings.conversion_timeout)
@@ -512,10 +514,12 @@ def _level_data(outcome: ChildOutcome, settings: ChartsConfig) -> ConvertedChart
             "error.chart.conversion_timed_out",
             {"seconds": settings.conversion_timeout},
         )
-    header = conversion.SECONDS_HEADER.size
+    header = conversion.RESULT_HEADER.size
     if outcome.returncode == 0 and len(outcome.stdout) > header:
-        (seconds,) = conversion.SECONDS_HEADER.unpack(outcome.stdout[:header])
-        return ConvertedChart(level_data=outcome.stdout[header:], seconds=seconds)
+        seconds, dynamic_stages = conversion.RESULT_HEADER.unpack(outcome.stdout[:header])
+        return ConvertedChart(
+            level_data=outcome.stdout[header:], seconds=seconds, dynamic_stages=dynamic_stages
+        )
     if outcome.returncode == conversion.EXIT_OUT_OF_MEMORY:
         raise too_large("error.chart.conversion_too_large", limit=settings.conversion_memory_limit)
     if outcome.returncode == conversion.EXIT_REJECTED:
@@ -541,7 +545,7 @@ async def convert_chart(
         disconnected: Tells whether the client went away, or None to never check.
 
     Returns:
-        ConvertedChart: Level data and chart length.
+        ConvertedChart: Level data, chart length and dynamic stage flag.
     """
     async with conversion_slot(context, disconnected):
         outcome = await _run_in_child(context, raw, disconnected)

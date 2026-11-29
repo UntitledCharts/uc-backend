@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response
 
+from app.badges import automatic_badges
 from app.context import AppContext, get_context
 from app.database import accounts as accounts_db
 from app.database import charts as charts_db
@@ -100,14 +101,15 @@ def staff_role(permissions: frozenset[str]) -> str | None:
     """Name the staff role shown on a profile image.
 
     Args:
-        permissions: The account's staff permissions.
+        permissions: The account's staff permissions, roles expanded.
 
     Returns:
-        str | None: ``Admin``, ``Moderator`` or None.
+        str | None: ``Admin``, ``Moderator`` or None, matching the automatic staff badge.
     """
-    if "staff.manage" in permissions:
+    badges = automatic_badges(permissions)
+    if "admin" in badges:
         return "Admin"
-    return "Moderator" if permissions else None
+    return "Moderator" if badges else None
 
 
 @router.get("/site", response_class=Response)
@@ -132,7 +134,7 @@ async def site_image(
         title = subtitle = None
     async with context.database.connection() as connection:
         picks, _ = await charts_db.list_charts(
-            connection, ChartFilters(staff_pick=True), 0, STAFF_PICK_JACKETS
+            connection, ChartFilters(chart_tier=1), 0, STAFF_PICK_JACKETS
         )
     keys = [jacket_key(chart) for chart in picks]
 
@@ -190,7 +192,7 @@ async def chart_image(
         "rating": str(chart.rating),
         "likes": chart.like_count,
         "comments": chart.comment_count,
-        "staff_pick": chart.staff_pick,
+        "staff_pick": chart.chart_tier >= 1,
         "files": keys,
     }
 
@@ -209,7 +211,7 @@ async def chart_image(
             rating=float(chart.rating),
             like_count=chart.like_count,
             comment_count=chart.comment_count,
-            staff_pick=chart.staff_pick,
+            staff_pick=chart.chart_tier >= 1,
             jacket=jacket,
             background=background,
             avatar=avatar,
