@@ -30,7 +30,7 @@ from app.database.core import Connection
 from app.errors import bad_request, not_found
 from app.models import present, schemas
 from app.services import account_collaborations, account_tags, purge, staff_log
-from app.services.chart_access import check_chart_id
+from app.services.chart_access import check_chart_id, listable
 
 router = APIRouter(prefix="/v1", tags=["accounts"])
 
@@ -243,7 +243,7 @@ async def list_account_comments(
                 ),
                 chart=(
                     present.chart(charts[row.chart_id], context.storage, show_deleted=True)
-                    if row.chart_id in charts
+                    if row.chart_id in charts and listable(principal, charts[row.chart_id])
                     else None
                 ),
             )

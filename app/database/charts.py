@@ -924,11 +924,13 @@ class PublishState(BaseModel):
         status: Visibility.
         scheduled_publish: When the chart goes public, None when it isn't scheduled.
         chart_seconds: Time of the last note in seconds.
+        difficulty: Difficulty name, None when not chosen yet.
     """
 
     status: ChartStatus
     scheduled_publish: datetime | None
     chart_seconds: float
+    difficulty: Difficulty | None
 
 
 async def lock_publish_state(connection: Connection, chart_id: str) -> PublishState | None:
@@ -945,7 +947,7 @@ async def lock_publish_state(connection: Connection, chart_id: str) -> PublishSt
         connection,
         PublishState,
         """
-        SELECT status::text AS status, scheduled_publish, chart_seconds
+        SELECT status::text AS status, scheduled_publish, chart_seconds, difficulty
         FROM charts WHERE id = $1 FOR UPDATE
         """,
         chart_id,
@@ -983,7 +985,7 @@ async def set_scheduled_publish(
 async def publish_due_charts(
     connection: Connection, limit: int, min_seconds: float
 ) -> list[tuple[str, bool]]:
-    """Publish charts whose scheduled time has passed, skipping ones known to be too short.
+    """Publish charts whose scheduled time has passed, skipping ones too short or without a difficulty.
 
     Args:
         connection: Database connection inside a transaction.
@@ -1002,6 +1004,7 @@ async def publish_due_charts(
               AND status <> 'PUBLIC'
               AND deleted_at IS NULL
               AND chart_seconds >= $2
+              AND difficulty IS NOT NULL
             ORDER BY scheduled_publish
             LIMIT $1
             FOR UPDATE SKIP LOCKED

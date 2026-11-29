@@ -1157,7 +1157,12 @@ async def edit_chart(
             new_hashes.get(column, current[column]) != current[column]
             for column in ("chart_file_hash", "music_file_hash")
         )
-        revision_changes = [] if staff_edit else revision_changes_of(chart, values)
+        revision_changes = revision_changes_of(
+            chart,
+            {column: value for column, value in values.items() if column in REVISION_FILES}
+            if staff_edit
+            else values,
+        )
         staff_changes = {
             column: (getattr(chart, attribute), values[column])
             for column, attribute in METADATA_COLUMNS.items()
@@ -1344,6 +1349,18 @@ def require_public_length(context: AppContext, seconds: float) -> None:
         raise conflict("error.chart.too_short", seconds=round(seconds, 2), min_seconds=minimum)
 
 
+def require_publishable(context: AppContext, state: charts_db.PublishState) -> None:
+    """Recheck, under the row lock, the rules a concurrent edit could break before publishing.
+
+    Args:
+        context: App context.
+        state: The chart's locked publish state.
+    """
+    require_public_length(context, state.chart_seconds)
+    if state.difficulty is None:
+        raise conflict("error.chart.difficulty_required")
+
+
 async def _check_public_rules(
     context: AppContext,
     principal: Principal,
@@ -1412,7 +1429,7 @@ async def set_visibility(
         if state is None:
             raise not_found("error.chart.not_found")
         if (body.status == "PUBLIC" and state.status != "PUBLIC") or publish_at is not None:
-            require_public_length(context, state.chart_seconds)
+            require_publishable(context, state)
         change = await charts_db.set_status(connection, chart_id, body.status)
         if change is None:
             raise not_found("error.chart.not_found")
@@ -1575,7 +1592,7 @@ async def set_schedule(
             raise not_found("error.chart.not_found")
         if state.status == "PUBLIC":
             raise bad_request("error.chart.already_public")
-        require_public_length(context, state.chart_seconds)
+        require_publishable(context, state)
         _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
         if previous != publish_at:
             await visibility_changes_db.record_schedule_change(

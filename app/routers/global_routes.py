@@ -14,7 +14,7 @@ from app.database import promotions as promotions_db
 from app.errors import not_found
 from app.models import present, schemas
 from app.services import account_tags, promotion_targeting
-from app.services.chart_access import check_chart_id
+from app.services.chart_access import check_chart_id, listable
 from app.services.client_ip import client_ip
 
 router = APIRouter(prefix="/v1", tags=["global"])
@@ -47,7 +47,7 @@ class ClickResult(BaseModel):
 async def _global_records(
     context: AppContext, principal: Principal, rows: list[leaderboards_db.RecordRow]
 ) -> list[schemas.GlobalRecord]:
-    """Attach charts and submitters to global records.
+    """Attach charts and submitters to global records, dropping ones on charts the caller can't see.
 
     Args:
         context: App context.
@@ -68,7 +68,7 @@ async def _global_records(
             chart=present.chart(charts[row.chart_id], context.storage),
         )
         for row in rows
-        if row.chart_id in charts
+        if row.chart_id in charts and listable(principal, charts[row.chart_id])
     ]
 
 

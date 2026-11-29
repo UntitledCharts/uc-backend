@@ -130,6 +130,23 @@ async def load_chart(
     return access
 
 
+def listable(principal: Principal, chart: charts_db.ChartRow) -> bool:
+    """Check whether a chart found through a list, not loaded by id, may be shown to the caller.
+
+    Follows load_chart for staff and owners, without looking up collaborators.
+
+    Args:
+        principal: The caller.
+        chart: The chart.
+
+    Returns:
+        bool: Whether to show it.
+    """
+    if principal.has_permission("chart.view_hidden") or chart.author == principal.sonolus_id:
+        return True
+    return not chart.hidden and chart.status != "PRIVATE"
+
+
 async def require_outranks_owner(connection: Connection, access: ChartAccess) -> None:
     """Apply the staff hierarchy when acting on someone else's chart.
 
