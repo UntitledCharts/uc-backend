@@ -17,7 +17,7 @@ text:
     artists: 50
     author: 50  # free-text charter name
     description: 1000
-    tag: 20  # per tag
+    tag: 40  # per tag
     account_description: 1000
     comment: 1500
     review_note: 1000

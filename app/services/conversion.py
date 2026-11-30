@@ -19,6 +19,20 @@ RESULT_HEADER = struct.Struct("<d?")
 PR_SET_PDEATHSIG = 1
 
 
+def _rebuild_conversion_error(status: int, code: str, params: dict[str, Any]) -> "ConversionError":
+    """Rebuild a pickled conversion error.
+
+    Args:
+        status: HTTP status of the error.
+        code: Machine-readable error code.
+        params: Values the client may need to render the error.
+
+    Returns:
+        ConversionError: The error.
+    """
+    return ConversionError(status, code, **params)
+
+
 class ConversionError(Exception):
     """A chart the converter refuses, reported to the client as an error code.
 
@@ -40,6 +54,14 @@ class ConversionError(Exception):
         self.status = status
         self.code = code
         self.params = params
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickle it with everything it was made from, so a worker process can raise it to its parent.
+
+        Returns:
+            tuple[Any, ...]: How to rebuild it.
+        """
+        return (_rebuild_conversion_error, (self.status, self.code, self.params))
 
     def to_json(self) -> str:
         """Serialize the error the way the child reports it on stderr.

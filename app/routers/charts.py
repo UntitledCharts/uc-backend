@@ -18,6 +18,7 @@ from app.database import charts as charts_db
 from app.database import collaborators as collaborators_db
 from app.database import leaderboards as leaderboards_db
 from app.database import reviews as reviews_db
+from app.database import spotlight as spotlight_db
 from app.database import staff_actions as staff_actions_db
 from app.database import visibility_changes as visibility_changes_db
 from app.database.charts import ChartFilters, SortBy
@@ -1756,7 +1757,10 @@ async def set_chart_tier(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Set a chart's staff tier; a Spotlight Chart only leaves Spotlight through removal nominations.
+    """Set a chart's staff tier.
+
+    A Spotlight Chart only leaves Spotlight through removal nominations, or forced by
+    chart.force_spotlight, which clears its nominations like a removal does.
 
     Args:
         chart_id: Chart id.
@@ -1776,9 +1780,12 @@ async def set_chart_tier(
         previous = await charts_db.lock_chart_tier(connection, chart_id)
         if previous is None:
             raise not_found("error.chart.not_found")
-        if previous >= charts_db.SPOTLIGHT_TIER > body.tier:
+        leaves_spotlight = previous >= charts_db.SPOTLIGHT_TIER > body.tier
+        if leaves_spotlight and not principal.has_permission("chart.force_spotlight"):
             raise conflict("error.chart.spotlight_locked")
         await charts_db.set_chart_tier(connection, chart_id, body.tier)
+        if leaves_spotlight:
+            await spotlight_db.clear_nominations(connection, chart_id)
         await staff_log.record(
             context,
             connection,
@@ -2000,6 +2007,42 @@ async def unreview_chart(
         revision,
         reviews,
     )
+    return Response(status_code=204)
+
+
+@router.post("/{chart_id}/needs-review", status_code=204)
+async def mark_needs_review(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+) -> Response:
+    """Send a reviewed public chart back to the review queue with a revision that only asks for it.
+
+    A revision nobody has reviewed yet is in the queue already, so that one is refused.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The staff member, or the admin key.
+
+    Returns:
+        Response: Empty response.
+    """
+    async with context.database.transaction() as connection:
+        access = await load_reviewable(connection, principal, chart_id)
+        if access.is_owner or (
+            principal.sonolus_id is not None
+            and await collaborators_db.get_collaborator(connection, chart_id, principal.sonolus_id)
+        ):
+            raise forbidden("error.chart.own_review")
+        revision = await reviews_db.lock_current_revision(connection, chart_id)
+        if revision is None:
+            raise not_found("error.chart.not_found")
+        if not await reviews_db.count_reviews(connection, chart_id, revision):
+            raise conflict("error.chart.review_pending")
+        await reviews_db.request_review(
+            connection, chart_id, principal.sonolus_id, principal.is_admin_key
+        )
     return Response(status_code=204)
 
 

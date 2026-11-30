@@ -3,6 +3,10 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
+from app.database.staff_actions import log_action
+
+# the change of a revision that only asks staff to review the chart again
+NEEDS_REVIEW = "needs_review"
 
 
 class ReviewRow(BaseModel):
@@ -32,11 +36,19 @@ class RevisionRow(BaseModel):
         revision: Revision number, from 1 at upload.
         changes: What changed since the previous revision; empty for the upload.
         created_at: When the revision started.
+        requester_id: Staff account that marked it as needing review, None otherwise.
+        requester_handle: That account's Sonolus handle.
+        requester_username: That account's Sonolus username.
+        requested_by_admin_key: Whether the admin key marked it as needing review.
     """
 
     revision: int
     changes: list[str]
     created_at: datetime
+    requester_id: str | None = None
+    requester_handle: int | None = None
+    requester_username: str | None = None
+    requested_by_admin_key: bool = False
 
 
 class SavedReview(BaseModel):
@@ -77,6 +89,34 @@ async def add_revision(connection: Connection, chart_id: str, changes: list[str]
             changes,
         )
     )
+
+
+async def request_review(
+    connection: Connection, chart_id: str, actor_id: str | None, via_admin_key: bool
+) -> int:
+    """Start a revision that only asks staff to review the chart again, logging who asked.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+        actor_id: Asking staff account, None for the admin key.
+        via_admin_key: Whether the admin key asks.
+
+    Returns:
+        int: The new revision number.
+    """
+    revision = await add_revision(connection, chart_id, [NEEDS_REVIEW])
+    await log_action(
+        connection,
+        actor_id,
+        via_admin_key,
+        "review_request",
+        "chart",
+        chart_id,
+        None,
+        str(revision),
+    )
+    return revision
 
 
 async def add_first_revision(connection: Connection, chart_id: str) -> None:
@@ -148,6 +188,22 @@ async def delete_review(connection: Connection, chart_id: str, reviewer_id: str)
     return None if removed is None else int(removed)
 
 
+async def lock_current_revision(connection: Connection, chart_id: str) -> int | None:
+    """Lock a chart's row until the transaction ends, reading its current revision.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        int | None: The revision, None when the chart doesn't exist.
+    """
+    value = await fetch_value(
+        connection, "SELECT revision FROM charts WHERE id = $1 FOR UPDATE", chart_id
+    )
+    return None if value is None else int(value)
+
+
 async def count_reviews(connection: Connection, chart_id: str, revision: int) -> int:
     """Count the reviews of one chart revision.
 
@@ -183,8 +239,19 @@ async def list_revisions(connection: Connection, chart_id: str) -> list[Revision
         connection,
         RevisionRow,
         """
-        SELECT revision, changes, created_at FROM chart_revisions
-        WHERE chart_id = $1 ORDER BY revision DESC
+        SELECT r.revision, r.changes, r.created_at,
+            s.actor_id AS requester_id, a.sonolus_handle AS requester_handle,
+            a.sonolus_username AS requester_username,
+            COALESCE(s.via_admin_key, false) AS requested_by_admin_key
+        FROM chart_revisions r
+        LEFT JOIN LATERAL (
+            SELECT actor_id, via_admin_key FROM staff_actions
+            WHERE action = 'review_request' AND target_type = 'chart'
+                AND target_id = r.chart_id AND new_value = r.revision::text
+            ORDER BY id LIMIT 1
+        ) s ON true
+        LEFT JOIN accounts a ON a.sonolus_id = s.actor_id
+        WHERE r.chart_id = $1 ORDER BY r.revision DESC
         """,
         chart_id,
     )

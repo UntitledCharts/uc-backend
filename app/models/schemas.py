@@ -205,11 +205,14 @@ class ChartRevision(Schema):
     Attributes:
         revision: Revision number, from 1 at upload.
         changes: What changed since the previous revision, empty for the upload: any of rating,
-            difficulty, tags, title, artists, chart, audio, preview, jacket and background.
+            difficulty, tags, title, artists, chart, audio, preview, jacket and background, or
+            needs_review for one staff started only to have the chart reviewed again.
         created_at: When the revision started.
         reviews: Reviews of this revision, oldest first.
         visibility_changes: Visibility and schedule changes made while this revision was current,
             oldest first.
+        requested_by: Staff account that marked it as needing review, None otherwise.
+        requested_by_admin_key: Whether the admin key marked it as needing review.
     """
 
     revision: int
@@ -217,6 +220,8 @@ class ChartRevision(Schema):
     created_at: datetime
     reviews: list[ChartReview]
     visibility_changes: list[ChartVisibilityChange]
+    requested_by: AccountSummary | None = None
+    requested_by_admin_key: bool = False
 
 
 class BadgeInfo(Schema):
@@ -1063,12 +1068,16 @@ class ChartSpotlight(Schema):
         own: Whether the caller owns or collaborates on it, so may not nominate it.
         nominations: Nominations for Spotlight, oldest first.
         removal_nominations: Nominations for removal from Spotlight, oldest first.
+        nominated: Whether the caller has nominated it for Spotlight.
+        removal_nominated: Whether the caller has nominated it for removal from Spotlight.
     """
 
     needed: int
     own: bool
     nominations: list[SpotlightNomination]
     removal_nominations: list[SpotlightNomination]
+    nominated: bool = False
+    removal_nominated: bool = False
 
 
 class NominatedChart(Schema):

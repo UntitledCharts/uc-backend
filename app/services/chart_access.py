@@ -76,6 +76,7 @@ class ChartAccess:
                 "chart.hard_delete",
                 "chart.view_hidden",
                 "chart.tier",
+                "chart.force_spotlight",
                 "chart.review",
                 "chart.metadata",
                 "comment.delete",

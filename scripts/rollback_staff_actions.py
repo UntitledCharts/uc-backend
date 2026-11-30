@@ -61,6 +61,7 @@ _TARGET_ONLY_ACTIONS = {"comment_delete", "delete", "undelete"}
 _BOOL_VALUE_ACTIONS = {"ban", "staff_pick"}
 _INT_TARGET_ACTIONS = {"comment_delete"}
 IRREVERSIBLE_ACTIONS = {
+    "review_request",
     "account_delete",
     "leaderboard_delete",
     "chart_purge",

@@ -464,7 +464,10 @@ async def revoke_permission(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Revoke a staff permission; one a granted role includes only goes away with that role.
+    """Revoke a staff permission's own grant.
+
+    One a granted role or permission also includes stays in effect through it, so revoking both
+    works in any order.
 
     Args:
         account_id: Account id.
@@ -480,12 +483,6 @@ async def revoke_permission(
     async with context.database.transaction() as connection:
         target = await _target_account(connection, account_id)
         await _check_staff_target(connection, principal, target)
-        granted = {
-            grant.permission for grant in await permissions_db.list_grants(connection, account_id)
-        }
-        including = included_by(permission, granted)
-        if including is not None:
-            raise bad_request("error.staff.permission_included", included_by=including)
         if await permissions_db.revoke_permission(connection, account_id, permission):
             await staff_log.record(
                 context,

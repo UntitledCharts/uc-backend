@@ -510,6 +510,16 @@ def chart_revisions(
             created_at=revision.created_at,
             reviews=by_revision.get(revision.revision, []),
             visibility_changes=changes_by_revision.get(revision.revision, []),
+            requested_by=schemas.AccountSummary(
+                id=revision.requester_id,
+                handle=revision.requester_handle,
+                username=revision.requester_username,
+            )
+            if revision.requester_id is not None
+            and revision.requester_handle is not None
+            and revision.requester_username is not None
+            else None,
+            requested_by_admin_key=revision.requested_by_admin_key,
         )
         for revision in revisions
     ]

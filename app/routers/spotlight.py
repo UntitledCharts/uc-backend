@@ -83,11 +83,14 @@ async def chart_spotlight(
         access = await load_chart(connection, principal, chart_id)
         nominations = await spotlight_db.list_nominations(connection, chart_id, False)
         removals = await spotlight_db.list_nominations(connection, chart_id, True)
+    viewer = principal.sonolus_id
     return schemas.ChartSpotlight(
         needed=context.constants.charts.spotlight_nominations,
         own=access.is_owner or bool(access.chart_permissions),
         nominations=_nominations(nominations),
         removal_nominations=_nominations(removals),
+        nominated=any(row.nominator_id == viewer for row in nominations),
+        removal_nominated=any(row.nominator_id == viewer for row in removals),
     )
 
 
