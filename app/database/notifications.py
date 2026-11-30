@@ -197,7 +197,7 @@ async def mark_read(connection: Connection, user_id: str, ids: list[int]) -> Non
     await connection.execute(
         """
         UPDATE notifications SET is_read = true
-        WHERE user_id = $1 AND id = ANY($2::integer[]) AND NOT is_read
+        WHERE user_id = $1 AND id = ANY($2::integer[]) AND NOT COALESCE(is_read, false)
         """,
         user_id,
         ids,
