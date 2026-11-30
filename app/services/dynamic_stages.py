@@ -48,9 +48,6 @@ ENGINE_DEFAULTS: dict[str, dict[str, float]] = {
     "StageStyleChange": {"alpha": 1, "divisionLineAlpha": 1, "noteAlpha": 1},
 }
 
-NOTE_FIELDS_AT_ZERO = ("elevation", "style", "segmentPresentation", "segmentThroughJudgeLine")
-NOTE_GUIDE_LAYERS = (0, 1)
-
 
 def _values(entity: dict[str, Any]) -> dict[str, float]:
     """Read an entity's numeric data fields.
@@ -90,21 +87,6 @@ def _event_changes_stage(archetype: str, values: dict[str, float]) -> bool:
         if abs(value - unchanged) > EPSILON:
             return True
     return False
-
-
-def _note_changes_stage(values: dict[str, float]) -> bool:
-    """Check whether a note uses a field that only dynamic stages draw.
-
-    Args:
-        values: The note's numeric fields.
-
-    Returns:
-        bool: True for elevation, colour style, full-screen or through-judge-line connectors, or a
-            guide drawn under or over everything.
-    """
-    if any(abs(values.get(name, 0)) > EPSILON for name in NOTE_FIELDS_AT_ZERO):
-        return True
-    return values.get("segmentLayer", 0) not in NOTE_GUIDE_LAYERS
 
 
 def _field(entity: dict[str, Any], name: str, key: str) -> Any:
@@ -175,9 +157,9 @@ def uses_dynamic_stages(level_data: Any) -> bool:
         level_data: Parsed level data.
 
     Returns:
-        bool: True when a camera or stage event changes something, a note uses a dynamic stage
-            field, or a stage goes undrawn for part of the level. A note's ``stage`` reference
-            alone doesn't count.
+        bool: True when a camera or stage event changes something, or a stage goes undrawn for
+            part of the level. Note fields, such as a note's ``stage`` reference, its elevation or
+            colour, or how its guide is drawn, don't count.
     """
     if not isinstance(level_data, dict):
         return False
@@ -202,10 +184,7 @@ def uses_dynamic_stages(level_data: Any) -> bool:
         elif archetype == "Stage":
             stages.append(entity)
         elif archetype.endswith("Note"):
-            values = _values(entity)
-            if _note_changes_stage(values):
-                return True
-            last_note_beat = max(last_note_beat, values.get("#BEAT", 0))
+            last_note_beat = max(last_note_beat, _values(entity).get("#BEAT", 0))
     return any(
         _hides_stage(
             bool(_field(stage, "fromStart", "value")),
