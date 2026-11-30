@@ -67,6 +67,16 @@ class SettingsChange(schemas.Schema):
     notifications: dict[str, bool] | None = None
 
 
+class ShownNotifications(schemas.Schema):
+    """The notifications a list just showed.
+
+    Attributes:
+        ids: Their ids.
+    """
+
+    ids: list[Annotated[int, Field(ge=1, le=2147483647)]] = Field(min_length=1, max_length=100)
+
+
 class ReadState(schemas.Schema):
     """New read state of a notification.
 
@@ -391,26 +401,24 @@ async def list_notifications(
 
 
 @router.post("/notifications/read", status_code=204)
-async def read_all_notifications(
+async def mark_notifications_read(
+    body: ShownNotifications,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
-    kind: NotificationKind | None = None,
-    severity: Severity | None = None,
 ) -> Response:
-    """Mark the caller's notifications read, for a list that was just looked at.
+    """Mark the notifications a list just showed read, and only those.
 
     Args:
+        body: The shown notifications; ids of other accounts' ones are ignored.
         context: App context.
         principal: The caller.
-        kind: Only this kind, as the list was filtered.
-        severity: Only this severity, as the list was filtered.
 
     Returns:
         Response: Empty response.
     """
     account = principal.require_account()
     async with context.database.connection() as connection:
-        await notifications_db.read_all(connection, account.sonolus_id, kind, severity)
+        await notifications_db.mark_read(connection, account.sonolus_id, body.ids)
     return Response(status_code=204)
 
 

@@ -186,23 +186,21 @@ async def unread_counts(connection: Connection, user_id: str) -> tuple[int, int]
     return (int(row["unread"]), int(row["critical"])) if row else (0, 0)
 
 
-async def read_all(
-    connection: Connection,
-    user_id: str,
-    kind: NotificationKind | None = None,
-    severity: Severity | None = None,
-) -> None:
-    """Mark an account's notifications read, optionally only one kind or severity.
+async def mark_read(connection: Connection, user_id: str, ids: list[int]) -> None:
+    """Mark some of an account's notifications read.
 
     Args:
         connection: Database connection.
         user_id: Recipient account id.
-        kind: Only this kind.
-        severity: Only this severity.
+        ids: Notification ids, other accounts' ones are left alone.
     """
-    where, args = _filters(kind, severity, True)
     await connection.execute(
-        f"UPDATE notifications SET is_read = true WHERE user_id = $1{where}", user_id, *args
+        """
+        UPDATE notifications SET is_read = true
+        WHERE user_id = $1 AND id = ANY($2::integer[]) AND NOT is_read
+        """,
+        user_id,
+        ids,
     )
 
 
