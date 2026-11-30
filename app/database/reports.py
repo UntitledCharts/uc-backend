@@ -85,6 +85,87 @@ async def count_open_by(connection: Connection, reporter_id: str) -> int:
     )
 
 
+async def lock_reporter(connection: Connection, reporter_id: str) -> None:
+    """Make the account's other report submissions wait for the transaction.
+
+    Args:
+        connection: Database connection inside a transaction.
+        reporter_id: Reporting account.
+    """
+    await connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('report:' || $1::text, 0))", reporter_id
+    )
+
+
+async def has_open_report(
+    connection: Connection,
+    reporter_id: str,
+    target_type: ReportTarget,
+    chart_id: str,
+    comment_id: int | None,
+    record_id: int | None,
+) -> bool:
+    """Check whether the account already has an open report on a chart, comment or replay.
+
+    Args:
+        connection: Database connection.
+        reporter_id: Reporting account.
+        target_type: What is reported.
+        chart_id: The chart, or the chart the comment or replay is on.
+        comment_id: Reported comment.
+        record_id: Reported leaderboard record.
+
+    Returns:
+        bool: Whether one is open.
+    """
+    return bool(
+        await fetch_value(
+            connection,
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM reports
+                WHERE reporter_id = $1 AND status = 'open' AND target_type = $2 AND chart_id = $3
+                    AND COALESCE(comment_id, 0) = COALESCE($4::bigint, 0)
+                    AND COALESCE(record_id, 0) = COALESCE($5::bigint, 0)
+            )
+            """,
+            reporter_id,
+            target_type,
+            chart_id,
+            comment_id,
+            record_id,
+        )
+    )
+
+
+async def has_open_resource_report(
+    connection: Connection, reporter_id: str, resource_id: UUID
+) -> bool:
+    """Check whether the account already has an open report on a resource.
+
+    Args:
+        connection: Database connection.
+        reporter_id: Reporting account.
+        resource_id: Reported resource.
+
+    Returns:
+        bool: Whether one is open.
+    """
+    return bool(
+        await fetch_value(
+            connection,
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM reports
+                WHERE reporter_id = $1 AND status = 'open' AND resource_id = $2
+            )
+            """,
+            reporter_id,
+            resource_id,
+        )
+    )
+
+
 async def create_report(
     connection: Connection,
     target_type: ReportTarget,

@@ -1,8 +1,12 @@
 import argparse
 import asyncio
 import json
+import shutil
+import tempfile
+from pathlib import Path
 
 from app.database import resources as resources_db
+from app.database.core import Connection
 from app.resource_kinds import SLOTS, USER_KINDS, ResourceKind, default_settings
 from app.services import resource_files
 from app.services.storage import Storage
@@ -21,40 +25,60 @@ async def run(args: argparse.Namespace) -> None:
     connection = await connect(config.database)
     storage = Storage(config.storage)
     try:
-        row = await resources_db.get_resource(connection, kind, args.name)
-        if row is None:
-            raise SystemExit(f"no {kind} named {args.name!r}")
-        if row.official:
-            raise SystemExit(f"{kind} {args.name} is already official")
-        folder = ROOT / kind / row.name
-        if folder.exists():
-            raise SystemExit(f"{folder.relative_to(ROOT.parent)} already exists")
-        author = (
-            args.author if args.author is not None else f"{row.owner_username}#{row.owner_handle}"
-        )
-        print(f"{kind} {row.name} ({row.title!r}) from {row.owner_username}#{row.owner_handle}")
-        print(
-            f"  credited as {author!r}, files moved to {resource_files.resource_prefix(kind, row.name, None, None)}"
-        )
-        print(
-            f"  written to {folder.relative_to(ROOT.parent)}, commit it so upload_resources keeps it"
-        )
-        if not args.apply:
-            print("Dry run: nothing changed. Run again with --apply.")
-            return
-        await storage.open()
-        source = resource_files.row_prefix(row)
-        files: dict[str, bytes] = {}
-        for name, digest in row.files.items():
-            found = await storage.get(source + digest)
-            if found is None:
-                raise SystemExit(f"{name} ({digest}) is missing from storage, nothing changed")
-            files[name] = found[0]
-        settings = default_settings(kind)
-        folder.mkdir(parents=True)
+        async with resources_db.holding_files(connection, kind, args.name):
+            await promote(args, kind, connection, storage)
+    finally:
+        await connection.close()
+        await storage.close()
+
+
+async def promote(
+    args: argparse.Namespace,
+    kind: ResourceKind,
+    connection: Connection,
+    storage: Storage,
+) -> None:
+    """Promote the resource while nothing else can change its files.
+
+    Args:
+        args: Parsed command line.
+        kind: Resource kind.
+        connection: Database connection holding the resource's files.
+        storage: Object storage, opened here when applying.
+    """
+    row = await resources_db.get_resource(connection, kind, args.name)
+    if row is None:
+        raise SystemExit(f"no {kind} named {args.name!r}")
+    if row.official:
+        raise SystemExit(f"{kind} {args.name} is already official")
+    folder = ROOT / kind / row.name
+    if folder.exists():
+        raise SystemExit(f"{folder.relative_to(ROOT.parent)} already exists")
+    author = args.author if args.author is not None else f"{row.owner_username}#{row.owner_handle}"
+    print(f"{kind} {row.name} ({row.title!r}) from {row.owner_username}#{row.owner_handle}")
+    print(
+        f"  credited as {author!r}, files moved to {resource_files.resource_prefix(kind, row.name, None, None)}"
+    )
+    print(f"  written to {folder.relative_to(ROOT.parent)}, commit it so upload_resources keeps it")
+    if not args.apply:
+        print("Dry run: nothing changed. Run again with --apply.")
+        return
+    await storage.open()
+    source = resource_files.row_prefix(row)
+    files: dict[str, bytes] = {}
+    for name, digest in row.files.items():
+        found = await storage.get(source + digest)
+        if found is None:
+            raise SystemExit(f"{name} ({digest}) is missing from storage, nothing changed")
+        files[name] = found[0]
+    settings = default_settings(kind)
+    # the folder only appears once it's official, a failed run leaves nothing behind to retry around
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{row.name}-", dir=folder.parent))
+    try:
         for slot in SLOTS[kind]:
             if slot.name in files:
-                (folder / slot.repo).write_bytes(files[slot.name])
+                (staging / slot.repo).write_bytes(files[slot.name])
         manifest = {
             "title": row.title,
             "subtitle": row.subtitle,
@@ -62,17 +86,18 @@ async def run(args: argparse.Namespace) -> None:
             "description": row.description,
             "settings": settings,
         }
-        (folder / "resource.json").write_text(
+        (staging / "resource.json").write_text(
             json.dumps(manifest, indent=4, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         target = resource_files.resource_prefix(kind, row.name, None, None)
         await resource_files.store(storage, target, kind, files)
         await resources_db.make_official(connection, row.id, author or None, settings)
-        await storage.discard_prefix(source)
-        print("Done.")
+        staging.rename(folder)
     finally:
-        await connection.close()
-        await storage.close()
+        if staging.exists():
+            shutil.rmtree(staging)
+    await storage.discard_prefix(source)
+    print("Done.")
 
 
 def main() -> None:

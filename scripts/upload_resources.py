@@ -216,44 +216,64 @@ async def run(args: argparse.Namespace) -> None:
     if args.apply:
         await storage.open()
     try:
-        refused = 0
+        skipped: set[tuple[str, str]] = set()
         for item in found:
             row = await resources_db.get_resource(connection, item.kind, item.name)
             label = f"{item.kind} {item.name}"
             if row is not None and not row.official:
-                refused += 1
+                skipped.add((item.kind, item.name))
                 print(f"{label}: an account's resource already has this name, skipped")
+                continue
+            # engines come last, so every resource they use has been decided by now
+            missing = (
+                [
+                    f"{kind} {name}"
+                    for kind, name in engine_references(item.manifest.settings)
+                    if (kind, name) in skipped
+                ]
+                if item.kind == "engine"
+                else []
+            )
+            if missing:
+                skipped.add((item.kind, item.name))
+                print(f"{label}: uses skipped {', '.join(missing)}, skipped")
                 continue
             changes = describe(item, row, versions[item.kind])
             print(f"{label}: {', '.join(changes) if changes else 'up to date'}")
             if not args.apply or not changes:
                 continue
             prefix = resource_files.resource_prefix(item.kind, item.name, None, None)
-            before = row.files if row else {}
-            await resource_files.store(
-                storage,
-                prefix,
-                item.kind,
-                {
-                    name: data
-                    for name, data in item.files.items()
-                    if before.get(name) != item.hashes[name]
-                },
-            )
-            manifest = item.manifest
-            await resources_db.put_official(
-                connection,
-                item.kind,
-                item.name,
-                manifest.author,
-                versions[item.kind],
-                manifest.title,
-                manifest.subtitle,
-                manifest.description,
-                item.hashes,
-                manifest.settings,
-            )
-            await resource_files.discard_replaced(storage, prefix, before, item.hashes)
+            async with resources_db.holding_files(connection, item.kind, item.name):
+                row = await resources_db.get_resource(connection, item.kind, item.name)
+                if row is not None and not row.official:
+                    skipped.add((item.kind, item.name))
+                    print(f"{label}: an account's resource took this name meanwhile, skipped")
+                    continue
+                before = row.files if row else {}
+                await resource_files.store(
+                    storage,
+                    prefix,
+                    item.kind,
+                    {
+                        name: data
+                        for name, data in item.files.items()
+                        if before.get(name) != item.hashes[name]
+                    },
+                )
+                manifest = item.manifest
+                await resources_db.put_official(
+                    connection,
+                    item.kind,
+                    item.name,
+                    manifest.author,
+                    versions[item.kind],
+                    manifest.title,
+                    manifest.subtitle,
+                    manifest.description,
+                    item.hashes,
+                    manifest.settings,
+                )
+                await resource_files.discard_replaced(storage, prefix, before, item.hashes)
         local = {(item.kind, item.name) for item in found}
         records = await connection.fetch(
             "SELECT kind, name FROM resources WHERE official ORDER BY kind, name"
@@ -265,8 +285,8 @@ async def run(args: argparse.Namespace) -> None:
                 )
         if not args.apply:
             print("Dry run: nothing uploaded. Run again with --apply.")
-        if refused:
-            raise SystemExit(f"{refused} resource(s) skipped, rename their folders")
+        if skipped:
+            raise SystemExit(f"{len(skipped)} resource(s) skipped, rename their folders")
     finally:
         await connection.close()
         if args.apply:

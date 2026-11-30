@@ -794,6 +794,27 @@ async def lock_chart_tier(connection: Connection, chart_id: str) -> int | None:
     return None if value is None else int(value)
 
 
+async def lock_spotlight_state(connection: Connection, chart_id: str) -> tuple[int, bool] | None:
+    """Lock a chart's row until the transaction ends, reading its tier and whether it's public.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        tuple[int, bool] | None: The tier and whether it's public and not deleted, None when the
+            chart doesn't exist.
+    """
+    record = await connection.fetchrow(
+        """
+        SELECT chart_tier, status = 'PUBLIC' AND deleted_at IS NULL AS public
+        FROM charts WHERE id = $1 FOR UPDATE
+        """,
+        chart_id,
+    )
+    return None if record is None else (int(record["chart_tier"]), bool(record["public"]))
+
+
 async def set_chart_tier(connection: Connection, chart_id: str, tier: int) -> int | None:
     """Set a chart's staff tier.
 
@@ -960,12 +981,14 @@ class PublishState(BaseModel):
         scheduled_publish: When the chart goes public, None when it isn't scheduled.
         chart_seconds: Time of the last note in seconds.
         difficulty: Difficulty name, None when not chosen yet.
+        notice: Moderator notice the owner sees before making it public again.
     """
 
     status: ChartStatus
     scheduled_publish: datetime | None
     chart_seconds: float
     difficulty: Difficulty | None
+    notice: str | None
 
 
 async def lock_publish_state(connection: Connection, chart_id: str) -> PublishState | None:
@@ -982,7 +1005,7 @@ async def lock_publish_state(connection: Connection, chart_id: str) -> PublishSt
         connection,
         PublishState,
         """
-        SELECT status::text AS status, scheduled_publish, chart_seconds, difficulty
+        SELECT status::text AS status, scheduled_publish, chart_seconds, difficulty, notice
         FROM charts WHERE id = $1 FOR UPDATE
         """,
         chart_id,

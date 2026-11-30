@@ -1,4 +1,6 @@
 import json
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -331,19 +333,50 @@ async def engines_using(connection: Connection, kind: ResourceKind, name: str) -
     return [record["name"] for record in records]
 
 
-async def official_names(connection: Connection, kind: ResourceKind, names: list[str]) -> set[str]:
+FILES_LOCK = "hashtextextended('resource:' || $1::text || ':' || $2::text, 0)"
+
+
+@asynccontextmanager
+async def holding_files(
+    connection: Connection, kind: ResourceKind, name: str
+) -> AsyncGenerator[None, None]:
+    """Keep everyone else from changing a resource's files until the block ends.
+
+    Storing, recording and cleaning up files happen one resource change at a time, so a cleanup
+    never deletes a file another change has just started using again.
+
+    Args:
+        connection: Database connection, held for the whole block.
+        kind: Resource kind.
+        name: Resource name.
+
+    Returns:
+        AsyncGenerator[None, None]: Context holding the lock.
+    """
+    await connection.execute(f"SELECT pg_advisory_lock({FILES_LOCK})", kind, name)
+    try:
+        yield
+    finally:
+        await connection.execute(f"SELECT pg_advisory_unlock({FILES_LOCK})", kind, name)
+
+
+async def official_names(
+    connection: Connection, kind: ResourceKind, names: list[str], lock: bool = False
+) -> set[str]:
     """Find which of these names are official resources of a kind.
 
     Args:
-        connection: Database connection.
+        connection: Database connection, inside a transaction when locking.
         kind: Resource kind.
         names: Names to look up.
+        lock: Keep the ones found from being deleted until the transaction ends.
 
     Returns:
         set[str]: The ones that exist and are official.
     """
     records = await connection.fetch(
-        "SELECT name FROM resources WHERE kind = $1 AND official AND name = ANY($2::text[])",
+        "SELECT name FROM resources WHERE kind = $1 AND official AND name = ANY($2::text[])"
+        + (" FOR SHARE" if lock else ""),
         kind,
         names,
     )

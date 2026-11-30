@@ -1481,6 +1481,8 @@ async def set_visibility(
         (body.status == "PUBLIC" and access.chart.status != "PUBLIC") or publish_at is not None
     ) and await _check_public_rules(context, principal, access, body.force)
     schedule: tuple[datetime | None, datetime | None] | None = None
+    # writing a notice always takes staff power, even for a collaborator who can change visibility
+    by_staff = forced or sets_notice or _acting_as_staff(access)
     async with context.database.transaction() as connection:
         state = await charts_db.lock_publish_state(connection, chart_id)
         if state is None:
@@ -1496,7 +1498,7 @@ async def set_visibility(
             _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
             if previous != publish_at:
                 schedule = (previous, publish_at)
-        if forced or _acting_as_staff(access):
+        if by_staff:
             if change.previous_status != change.status:
                 await staff_log.record(
                     context,
@@ -1534,7 +1536,6 @@ async def set_visibility(
                     previous_notice,
                     notice,
                 )
-        by_staff = forced or _acting_as_staff(access)
         if change.previous_status != change.status or notice_changed:
             await visibility_changes_db.record_status_change(
                 connection,
@@ -1551,7 +1552,7 @@ async def set_visibility(
             and change.status != "PUBLIC"
             and (change.previous_status != change.status or notice_changed)
         ):
-            current_notice = notice if sets_notice else access.chart.notice
+            current_notice = notice if sets_notice else state.notice
             await notify.send(
                 connection,
                 principal.sonolus_id,

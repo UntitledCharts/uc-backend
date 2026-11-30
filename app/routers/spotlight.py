@@ -11,7 +11,7 @@ from app.database.core import Connection
 from app.errors import conflict, forbidden, not_found
 from app.models import present, schemas
 from app.services import notify, staff_log
-from app.services.chart_access import ChartAccess, load_chart
+from app.services.chart_access import ChartAccess, listable, load_chart
 
 router = APIRouter(prefix="/v1", tags=["spotlight"])
 
@@ -113,10 +113,14 @@ async def nominate_spotlight(
     became = False
     async with context.database.transaction() as connection:
         access = await load_chart(connection, principal, chart_id)
-        if access.chart.status != "PUBLIC" or access.chart.deleted_at is not None:
+        # whether it's still public is read under the same lock the tier changes under
+        state = await charts_db.lock_spotlight_state(connection, chart_id)
+        if state is None:
+            raise not_found("error.chart.not_found")
+        tier, public = state
+        if not public:
             raise conflict("error.chart.not_public")
         _require_not_own(access)
-        tier = await _locked_tier(connection, chart_id)
         if tier >= charts_db.SPOTLIGHT_TIER:
             raise conflict("error.chart.already_spotlight")
         if not await spotlight_db.add_nomination(connection, chart_id, nominator.sonolus_id, False):
@@ -311,7 +315,7 @@ async def spotlight_queue(
                 latest=row.latest,
             )
             for row in rows
-            if row.chart_id in charts
+            if row.chart_id in charts and listable(principal, charts[row.chart_id])
         ],
         page=page,
         page_count=present.page_count(total, page_size),

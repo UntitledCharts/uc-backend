@@ -97,6 +97,12 @@ async def _report(
             raise bad_request("error.report.explanation_required")
     elif body.reason not in reasons:
         raise bad_request("error.report.invalid_reason")
+    await reports_db.lock_reporter(connection, reporter.sonolus_id)
+    # a retry of a report that's still open does nothing, even at the limit
+    if await reports_db.has_open_report(
+        connection, reporter.sonolus_id, target, access.chart.id, comment_id, record_id
+    ):
+        return
     limit = context.constants.reports.max_open_per_account
     if await reports_db.count_open_by(connection, reporter.sonolus_id) >= limit:
         raise conflict("error.report.too_many", limit=limit)
@@ -152,13 +158,16 @@ async def report_resource(
     if body.reason not in context.constants.reports.resource_reasons:
         raise bad_request("error.report.invalid_reason")
     async with context.database.transaction() as connection:
-        row = await resources_db.get_resource(connection, kind, name)
+        row = await resources_db.get_resource(connection, kind, name, lock=True)
         if row is None:
             raise not_found("error.resource.not_found", kind=kind, name=name)
         if row.official:
             raise bad_request("error.resource.official_only", kind=kind)
         if row.owner_id == reporter.sonolus_id:
             raise forbidden("error.report.own_target")
+        await reports_db.lock_reporter(connection, reporter.sonolus_id)
+        if await reports_db.has_open_resource_report(connection, reporter.sonolus_id, row.id):
+            return Response(status_code=204)
         limit = context.constants.reports.max_open_per_account
         if await reports_db.count_open_by(connection, reporter.sonolus_id) >= limit:
             raise conflict("error.report.too_many", limit=limit)
@@ -455,7 +464,11 @@ async def list_reports(
     """
     principal.require_permission("report.manage")
     page_size = context.constants.reports.page_size
-    async with context.database.connection() as connection:
+    # the page and its count from one snapshot
+    async with (
+        context.database.connection() as connection,
+        connection.transaction(isolation="repeatable_read", readonly=True),
+    ):
         rows, total = await reports_db.list_reports(
             connection, status, target_type, page, page_size
         )
@@ -529,9 +542,11 @@ async def close_report(
             chart = (
                 await charts_db.get_chart(connection, report.chart_id) if report.chart_id else None
             )
+            # a chart the reporter can't see any more keeps its current title to itself
+            visible = chart is not None and chart.status != "PRIVATE" and not chart.hidden
             params = {
                 "target": report.target_type,
-                "chart": chart.title if chart else "",
+                "chart": chart.title if chart and visible else "",
                 "chart_id": report.chart_id,
             }
         await notify.send(connection, principal.sonolus_id, report.reporter_id, template, params)

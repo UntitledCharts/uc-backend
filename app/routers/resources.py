@@ -8,7 +8,7 @@ from pydantic import Field
 from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
 from app.database import resources as resources_db
-from app.database.core import Connection
+from app.database.core import Connection, transaction
 from app.database.resources import ResourceRow
 from app.errors import bad_request, conflict, not_found
 from app.models import present, schemas
@@ -203,12 +203,15 @@ def _require_manage(context: AppContext, principal: Principal, row: ResourceRow)
 async def _check_references(connection: Connection, settings: dict[str, Any]) -> None:
     """Refuse engine settings pointing at official resources that don't exist.
 
+    The ones found stay locked until the transaction ends, so a delete waits and then sees the
+    engine using them.
+
     Args:
-        connection: Database connection.
+        connection: Database connection inside a transaction.
         settings: Engine settings.
     """
     for kind, name in engine_references(settings):
-        if not await resources_db.official_names(connection, kind, [name]):
+        if not await resources_db.official_names(connection, kind, [name], lock=True):
             raise bad_request("error.resource.unknown_reference", kind=kind, name=name)
 
 
@@ -485,28 +488,34 @@ async def replace_files(
         "rom": rom,
     }
     files = await _read_files(context, kind, uploads, whole=False)
-    prefix = resource_files.row_prefix(row)
-    hashes = await resource_files.store(context.storage, prefix, kind, files)
-    async with context.database.transaction() as connection:
-        locked = await _load(connection, kind, name, lock=True)
-        if locked.id != row.id:
+    async with (
+        context.database.connection() as connection,
+        resources_db.holding_files(connection, kind, name),
+    ):
+        current = await _load(connection, kind, name)
+        if current.id != row.id:
             raise not_found("error.resource.not_found", kind=kind, name=name)
-        staff = _require_manage(context, principal, locked)
-        merged = {**locked.files, **hashes}
-        await resources_db.update_files(connection, locked.id, merged, _versions(context)[kind])
-        if staff:
-            await staff_log.record(
-                context,
-                connection,
-                principal,
-                "resource_files",
-                "resource",
-                _target(locked),
-                None,
-                ",".join(sorted(hashes)),
-            )
+        _require_manage(context, principal, current)
+        prefix = resource_files.row_prefix(current)
+        hashes = await resource_files.store(context.storage, prefix, kind, files)
+        async with transaction(connection):
+            locked = await _load(connection, kind, name, lock=True)
+            staff = _require_manage(context, principal, locked)
+            merged = {**locked.files, **hashes}
+            await resources_db.update_files(connection, locked.id, merged, _versions(context)[kind])
+            if staff:
+                await staff_log.record(
+                    context,
+                    connection,
+                    principal,
+                    "resource_files",
+                    "resource",
+                    _target(locked),
+                    None,
+                    ",".join(sorted(hashes)),
+                )
+        await resource_files.discard_replaced(context.storage, prefix, locked.files, merged)
         updated = await _load(connection, kind, name)
-    await resource_files.discard_replaced(context.storage, prefix, locked.files, merged)
     return _present(context, updated)
 
 
@@ -528,23 +537,28 @@ async def delete_resource(
     Returns:
         Response: Empty response.
     """
-    async with context.database.transaction() as connection:
-        row = await _load(connection, kind, name, lock=True)
-        staff = _require_manage(context, principal, row)
-        engines = await resources_db.engines_using(connection, kind, name)
-        if engines:
-            raise conflict("error.resource.in_use", engines=engines)
-        await resources_db.delete_resource(connection, row.id)
-        if staff:
-            await staff_log.record(
-                context,
-                connection,
-                principal,
-                "resource_delete",
-                "resource",
-                _target(row),
-                row.title,
-                None,
-            )
-    await context.storage.discard_prefix(resource_files.row_prefix(row))
+    async with (
+        context.database.connection() as connection,
+        resources_db.holding_files(connection, kind, name),
+    ):
+        async with transaction(connection):
+            row = await _load(connection, kind, name, lock=True)
+            staff = _require_manage(context, principal, row)
+            engines = await resources_db.engines_using(connection, kind, name)
+            if engines:
+                raise conflict("error.resource.in_use", engines=engines)
+            await resources_db.delete_resource(connection, row.id)
+            if staff:
+                await staff_log.record(
+                    context,
+                    connection,
+                    principal,
+                    "resource_delete",
+                    "resource",
+                    _target(row),
+                    row.title,
+                    None,
+                )
+        # still held, so the upload script can't put a new official one here before this is gone
+        await context.storage.discard_prefix(resource_files.row_prefix(row))
     return Response(status_code=204)
