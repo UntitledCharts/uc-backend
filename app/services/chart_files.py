@@ -141,6 +141,18 @@ def _png_bytes(image: Image.Image) -> bytes:
     return buffer.getvalue()
 
 
+def render_backgrounds(jacket: Image.Image) -> tuple[bytes, bytes]:
+    """Render the generated v1 and v3 backgrounds of a stored jacket.
+
+    Args:
+        jacket: The resized RGBA jacket.
+
+    Returns:
+        tuple[bytes, bytes]: The v1 and v3 background PNGs.
+    """
+    return _png_bytes(pjsk_bg.render_v1(jacket)), _png_bytes(pjsk_bg.render_v3(jacket))
+
+
 def process_jacket(data: bytes, size: int, max_pixels: int) -> JacketImages:
     """Resize a jacket and render its generated backgrounds.
 
@@ -157,10 +169,9 @@ def process_jacket(data: bytes, size: int, max_pixels: int) -> JacketImages:
         jacket = image.resize((size, size)).convert("RGBA")
     except (OSError, ValueError, Image.DecompressionBombError):
         raise bad_request("error.file.invalid_image") from None
+    background_v1, background_v3 = render_backgrounds(jacket)
     return JacketImages(
-        jacket=_png_bytes(jacket),
-        background_v1=_png_bytes(pjsk_bg.render_v1(jacket)),
-        background_v3=_png_bytes(pjsk_bg.render_v3(jacket)),
+        jacket=_png_bytes(jacket), background_v1=background_v1, background_v3=background_v3
     )
 
 
