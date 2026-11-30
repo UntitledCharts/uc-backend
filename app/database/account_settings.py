@@ -12,11 +12,14 @@ class AccountSettingsRow(BaseModel):
     Attributes:
         model_config: Ignores stored keys this version doesn't know.
         collaboration_invites: Whether others may invite the account to collaborate on charts.
+        notifications: Notification template to whether it's sent, for the templates people may
+            turn off; a template left out is sent.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     collaboration_invites: bool = True
+    notifications: dict[str, bool] = {}
 
 
 async def get_settings(connection: Connection, sonolus_id: str) -> AccountSettingsRow:

@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
@@ -318,7 +318,7 @@ class Chart(Schema):
             manage visibility, staff who see hidden charts and staff who can write notices get it.
         rating: Difficulty rating.
         status: Visibility.
-        chart_tier: Staff tier: 0 not picked, 1 staff pick.
+        chart_tier: Staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
         owner: Owning account.
         charter: Free-text charter name.
         like_count: Likes.
@@ -558,18 +558,24 @@ class AccountComment(Schema):
 
 
 class Notification(Schema):
-    """A notification.
+    """A notification: a template clients render with its params, or custom text from staff.
 
     Attributes:
         id: Notification id.
-        title: Title.
-        content: Body text, left out in listings.
+        template: Template key, None for a custom notification.
+        params: Values the template fills in.
+        severity: critical, important, moderate or informational.
+        title: Custom title, None for a template notification.
+        content: Custom body text.
         is_read: Whether it was read.
         created_at: Sending time.
     """
 
     id: int
-    title: str
+    template: str | None = None
+    params: dict[str, Any] = {}
+    severity: Literal["critical", "important", "moderate", "informational"]
+    title: str | None = None
     content: str | None = None
     is_read: bool
     created_at: datetime
@@ -581,10 +587,12 @@ class NotificationPage(Page[Notification]):
     Attributes:
         total: Notifications matching the filter, counted in the same snapshot as the items.
         unread_count: Unread notifications in total.
+        unread_critical: Unread critical notifications.
     """
 
     total: int
     unread_count: int
+    unread_critical: int = 0
 
 
 class Me(Schema):
@@ -593,11 +601,13 @@ class Me(Schema):
     Attributes:
         account: Public profile.
         unread_notifications: Unread notifications.
+        unread_critical_notifications: Unread critical notifications, which clients block on.
         upload_cooldown_until: Time before which the account can't upload.
     """
 
     account: PublicAccount
     unread_notifications: int
+    unread_critical_notifications: int = 0
     upload_cooldown_until: datetime | None = None
 
 
@@ -620,9 +630,11 @@ class AccountSettings(Schema):
 
     Attributes:
         collaboration_invites: Whether others may invite the account to collaborate on charts.
+        notifications: Every notification template people may turn off, to whether it's sent.
     """
 
     collaboration_invites: bool
+    notifications: dict[str, bool] = {}
 
 
 class AccountStats(Schema):
@@ -828,11 +840,13 @@ class PermissionInfo(Schema):
     Attributes:
         permission: Permission name.
         description_key: Localization key of its description.
-        includes: Permissions a role includes, empty for a single permission.
+        role: Whether it's a role rather than a single permission.
+        includes: Permissions it includes, empty for most single permissions.
     """
 
     permission: str
     description_key: str
+    role: bool
     includes: list[str]
 
 
@@ -924,3 +938,154 @@ class Limits(Schema):
     text: dict[str, int]
     rating: dict[str, int]
     min_music_seconds: float
+
+
+class ResourceFile(Schema):
+    """A resource file as Sonolus locates it.
+
+    Attributes:
+        hash: SHA-1 of the file.
+        url: Where to download it.
+    """
+
+    hash: str
+    url: str
+
+
+class Resource(Schema):
+    """An engine, skin, particle or effect.
+
+    Attributes:
+        kind: engine, skin, particle or effect.
+        name: Sonolus item name, unique within the kind.
+        official: Whether it's one of ours from the repo; those have no owner.
+        outdated: Whether its files were uploaded under an older Sonolus version than the current one.
+        version: Sonolus item version its files were uploaded under.
+        title: Title.
+        subtitle: Subtitle.
+        description: Description.
+        author: The credit of an official one, the owner as ``username#handle`` otherwise.
+        owner: Uploading account, None for official ones.
+        thumbnail: Thumbnail image.
+        files: The other files keyed by Sonolus item field, like data, texture or playData.
+        settings: Kind-specific settings, only official ones have any set.
+        created_at: When it was created.
+        updated_at: When it last changed.
+        is_own: Whether the caller owns it, only filled in on the details of one resource.
+    """
+
+    kind: str
+    name: str
+    official: bool
+    outdated: bool
+    version: int
+    title: str
+    subtitle: str
+    description: str
+    author: str
+    owner: AccountSummary | None
+    thumbnail: ResourceFile
+    files: dict[str, ResourceFile]
+    settings: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+    is_own: bool = False
+
+
+class ReportReasons(Schema):
+    """Preset reasons each report target accepts; replays take an explanation instead.
+
+    Attributes:
+        chart: Reasons for reporting a chart.
+        comment: Reasons for reporting a comment.
+        resource: Reasons for reporting a community resource.
+    """
+
+    chart: list[str]
+    comment: list[str]
+    resource: list[str]
+
+
+class Report(Schema):
+    """A report of a chart, a comment or a replay, for staff.
+
+    Attributes:
+        id: Report id.
+        target_type: chart, comment, replay or resource.
+        chart: The chart, or the one the comment or replay is on; None when the caller can't see it
+            and for resources.
+        comment: The reported comment, None for other targets or once it is purged.
+        record: The reported leaderboard record, None for other targets or once it is deleted.
+        resource: The reported resource, None for other targets or once it is deleted.
+        reporter: Reporting account, None once it is deleted.
+        reason: Preset reason, None for replays.
+        explanation: The reporter's own words.
+        status: open, resolved or dismissed.
+        resolver: Staff member who closed it, None while open, for the admin key or once deleted.
+        note: Staff note left when closing it.
+        resolved_at: When it was closed.
+        created_at: When it was sent.
+    """
+
+    id: int
+    target_type: Literal["chart", "comment", "replay", "resource"]
+    chart: Chart | None = None
+    comment: Comment | None = None
+    record: LeaderboardRecord | None = None
+    resource: Resource | None = None
+    reporter: AccountSummary | None = None
+    reason: str | None = None
+    explanation: str | None = None
+    status: Literal["open", "resolved", "dismissed"]
+    resolver: AccountSummary | None = None
+    note: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+
+
+class SpotlightNomination(Schema):
+    """A staff member's nomination for Spotlight, or for removal from it.
+
+    Attributes:
+        nominator: Nominating account.
+        created_at: When it was nominated.
+    """
+
+    nominator: AccountSummary
+    created_at: datetime
+
+
+class ChartSpotlight(Schema):
+    """A chart's Spotlight nominations, for staff.
+
+    Attributes:
+        needed: Nominations that make a chart a Spotlight Chart, or remove it.
+        own: Whether the caller owns or collaborates on it, so may not nominate it.
+        nominations: Nominations for Spotlight, oldest first.
+        removal_nominations: Nominations for removal from Spotlight, oldest first.
+    """
+
+    needed: int
+    own: bool
+    nominations: list[SpotlightNomination]
+    removal_nominations: list[SpotlightNomination]
+
+
+class NominatedChart(Schema):
+    """A chart waiting for enough Spotlight nominations, or removal nominations.
+
+    Attributes:
+        chart: The chart.
+        nominations: Nominations so far.
+        needed: Nominations it takes.
+        nominated: Whether the caller nominated it.
+        own: Whether the caller owns or collaborates on it, so may not nominate it.
+        latest: When it was last nominated.
+    """
+
+    chart: Chart
+    nominations: int
+    needed: int
+    nominated: bool
+    own: bool
+    latest: datetime

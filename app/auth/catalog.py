@@ -8,17 +8,21 @@ StaffPermission = Literal[
     "chart.hard_delete",
     "chart.view_hidden",
     "chart.tier",
+    "chart.force_spotlight",
     "chart.review",
     "chart.metadata",
     "comment.delete",
     "leaderboard.delete",
     "notification.send",
+    "report.manage",
     "staff.log",
     "account.ban",
     "account.delete",
     "staff.manage",
     "badge.manage",
     "account.hard_delete",
+    "resources.moderate",
+    "resources.official",
     "role.mod",
     "role.admin",
     "role.superadmin",
@@ -36,20 +40,43 @@ MOD_PERMISSIONS: frozenset[str] = frozenset(
         "comment.delete",
         "leaderboard.delete",
         "notification.send",
+        "report.manage",
         "staff.log",
+        "resources.moderate",
     }
 )
 
 ADMIN_PERMISSIONS: frozenset[str] = MOD_PERMISSIONS | frozenset(
-    {"account.ban", "account.delete", "staff.manage", "badge.manage"}
+    {"chart.force_spotlight", "account.ban", "account.delete", "staff.manage", "badge.manage"}
 )
 
-SUPERADMIN_PERMISSIONS: frozenset[str] = frozenset({"chart.hard_delete", "account.hard_delete"})
+SUPERADMIN_PERMISSIONS: frozenset[str] = frozenset(
+    {"chart.hard_delete", "account.hard_delete", "resources.official"}
+)
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "role.superadmin": ADMIN_PERMISSIONS | SUPERADMIN_PERMISSIONS | frozenset({"role.admin"}),
     "role.admin": ADMIN_PERMISSIONS | frozenset({"role.mod"}),
     "role.mod": MOD_PERMISSIONS,
+}
+
+# not a role, handling a report needs the tools to act on it
+REPORT_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        "chart.visibility",
+        "chart.metadata",
+        "chart.delete",
+        "chart.view_hidden",
+        "chart.restore",
+        "leaderboard.delete",
+        "comment.delete",
+        "resources.moderate",
+    }
+)
+
+PERMISSION_INCLUDES: dict[str, frozenset[str]] = {
+    **ROLE_PERMISSIONS,
+    "report.manage": REPORT_PERMISSIONS,
 }
 
 ALL_STAFF_PERMISSIONS: frozenset[str] = (
@@ -64,38 +91,42 @@ ADMIN_BADGE_PERMISSIONS: frozenset[str] = (
 
 
 def effective_permissions(permissions: Iterable[str]) -> frozenset[str]:
-    """Expand roles into the permissions they include.
+    """Expand roles, and permissions that include others, into everything they include.
 
     Args:
         permissions: Permissions granted to an account.
 
     Returns:
-        frozenset[str]: The granted permissions plus everything their roles include.
+        frozenset[str]: The granted permissions plus everything they include.
     """
     held = set(permissions)
-    pending = [role for role in held if role in ROLE_PERMISSIONS]
+    pending = [permission for permission in held if permission in PERMISSION_INCLUDES]
     while pending:
-        for included in ROLE_PERMISSIONS[pending.pop()]:
+        for included in PERMISSION_INCLUDES[pending.pop()]:
             if included not in held:
                 held.add(included)
-                if included in ROLE_PERMISSIONS:
+                if included in PERMISSION_INCLUDES:
                     pending.append(included)
     return frozenset(held)
 
 
-def including_role(permission: str, granted: Iterable[str]) -> str | None:
-    """Find the granted role that includes a permission.
+def included_by(permission: str, granted: Iterable[str]) -> str | None:
+    """Find the granted role or permission that includes a permission.
 
     Args:
         permission: The permission.
         granted: Permissions granted to an account.
 
     Returns:
-        str | None: The outermost granted role including it, None when no role does.
+        str | None: The outermost granted one including it, roles first, None when none does.
     """
-    for role in ROLE_PERMISSIONS:
-        if role in granted and role != permission and permission in effective_permissions([role]):
-            return role
+    for including in PERMISSION_INCLUDES:
+        if (
+            including in granted
+            and including != permission
+            and permission in effective_permissions([including])
+        ):
+            return including
     return None
 
 

@@ -117,7 +117,111 @@ WHERE action IN ('permission_grant', 'permission_revoke')
 
 ALTER TABLE account_permissions ADD CONSTRAINT account_permissions_permission_check CHECK (permission IN (
     'chart.visibility', 'chart.delete', 'chart.restore', 'chart.hard_delete', 'chart.view_hidden',
-    'chart.tier', 'chart.review', 'chart.metadata', 'comment.delete', 'leaderboard.delete',
-    'notification.send', 'staff.log', 'account.ban', 'account.delete', 'staff.manage',
-    'badge.manage', 'account.hard_delete', 'role.mod', 'role.admin', 'role.superadmin'
+    'chart.tier', 'chart.force_spotlight', 'chart.review', 'chart.metadata', 'comment.delete',
+    'leaderboard.delete', 'notification.send', 'report.manage', 'staff.log', 'account.ban',
+    'account.delete', 'staff.manage', 'badge.manage', 'account.hard_delete', 'resources.moderate',
+    'resources.official', 'role.mod', 'role.admin', 'role.superadmin'
 ));
+
+-- official ones come from the repo through scripts and have no owner, the rest belong to their uploader
+CREATE TABLE resources (
+    id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+    kind text NOT NULL CHECK (kind IN ('engine', 'skin', 'particle', 'effect')),
+    name text NOT NULL CHECK (name ~ '^[A-Za-z0-9_-]{1,64}$'),
+    official boolean DEFAULT false NOT NULL,
+    owner_id text REFERENCES accounts(sonolus_id) ON DELETE CASCADE,
+    author text,
+    version integer NOT NULL,
+    title text NOT NULL,
+    subtitle text DEFAULT '' NOT NULL,
+    description text DEFAULT '' NOT NULL,
+    files jsonb NOT NULL,
+    settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT resources_kind_name_key UNIQUE (kind, name),
+    CONSTRAINT resources_owner_check CHECK (official = (owner_id IS NULL)),
+    CONSTRAINT resources_author_check CHECK (official OR author IS NULL),
+    CONSTRAINT resources_engine_check CHECK (official OR kind <> 'engine')
+);
+
+CREATE INDEX idx_resources_owner ON resources USING btree (owner_id);
+
+CREATE TABLE reports (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    target_type text NOT NULL CHECK (target_type IN ('chart', 'comment', 'replay', 'resource')),
+    chart_id text REFERENCES charts(id) ON DELETE CASCADE,
+    comment_id integer REFERENCES comments(id) ON DELETE SET NULL,
+    record_id integer REFERENCES leaderboards(id) ON DELETE SET NULL,
+    resource_id uuid REFERENCES resources(id) ON DELETE SET NULL,
+    reporter_id text REFERENCES accounts(sonolus_id) ON DELETE SET NULL,
+    reason text,
+    explanation text,
+    status text DEFAULT 'open' NOT NULL CHECK (status IN ('open', 'resolved', 'dismissed')),
+    resolver_id text REFERENCES accounts(sonolus_id) ON DELETE SET NULL,
+    note text,
+    resolved_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT reports_target_check CHECK ((target_type = 'resource') = (chart_id IS NULL))
+);
+
+CREATE INDEX idx_reports_chart ON reports USING btree (chart_id, created_at);
+
+CREATE INDEX idx_reports_open ON reports USING btree (created_at) WHERE (status = 'open');
+
+CREATE UNIQUE INDEX idx_reports_open_target ON reports USING btree (
+    reporter_id, target_type, chart_id, COALESCE(comment_id, 0), COALESCE(record_id, 0)
+) WHERE (status = 'open' AND (target_type = 'chart' OR comment_id IS NOT NULL OR record_id IS NOT NULL));
+
+CREATE UNIQUE INDEX idx_reports_open_resource ON reports USING btree (reporter_id, resource_id)
+    WHERE (status = 'open' AND resource_id IS NOT NULL);
+
+CREATE TABLE spotlight_nominations (
+    chart_id text NOT NULL REFERENCES charts(id) ON DELETE CASCADE,
+    nominator_id text NOT NULL REFERENCES accounts(sonolus_id) ON DELETE CASCADE,
+    removal boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    PRIMARY KEY (chart_id, removal, nominator_id)
+);
+
+CREATE INDEX idx_spotlight_nominations_nominator ON spotlight_nominations USING btree (nominator_id);
+
+ALTER TABLE notifications ALTER COLUMN title DROP NOT NULL;
+ALTER TABLE notifications ADD COLUMN template text;
+ALTER TABLE notifications ADD COLUMN params jsonb DEFAULT '{}'::jsonb NOT NULL;
+ALTER TABLE notifications ADD COLUMN severity text DEFAULT 'moderate' NOT NULL;
+
+UPDATE notifications SET template = 'chart_deleted', severity = 'critical', title = NULL, content = NULL,
+    params = jsonb_build_object('chart', substring(content FROM '^#CHART_DELETED\n(.*)$'))
+WHERE content ~ '^#CHART_DELETED\n';
+
+UPDATE notifications SET template = 'comment_deleted', severity = 'critical', title = NULL, content = NULL,
+    params = jsonb_build_object('comment', substring(content FROM '^#COMMENT_DELETED\n(.*)$'))
+WHERE content ~ '^#COMMENT_DELETED\n';
+
+UPDATE notifications SET template = 'replay_deleted', severity = 'critical', title = NULL, content = NULL,
+    params = jsonb_build_object('chart', substring(content FROM '^#LEADERBOARD_SCORE_DELETED\n(.*)$'))
+WHERE content ~ '^#LEADERBOARD_SCORE_DELETED\n';
+
+UPDATE notifications SET template = 'chart_visibility', severity = 'critical', title = NULL, content = NULL,
+    params = jsonb_strip_nulls(jsonb_build_object(
+        'status', (regexp_match(content, '^#CHART_VISIBILITY_CHANGED\n([^\n]*)\n([^\n]*)(?:\n(.*))?$'))[1],
+        'chart', (regexp_match(content, '^#CHART_VISIBILITY_CHANGED\n([^\n]*)\n([^\n]*)(?:\n(.*))?$'))[2],
+        'notice', NULLIF((regexp_match(content, '^#CHART_VISIBILITY_CHANGED\n([^\n]*)\n([^\n]*)(?:\n(.*))?$'))[3], '')
+    ))
+WHERE content ~ '^#CHART_VISIBILITY_CHANGED\n[^\n]*\n';
+
+UPDATE notifications SET template = 'collaboration_invite', title = NULL, content = NULL,
+    params = jsonb_build_object(
+        'inviter', (regexp_match(content, '^(.*) invited you to collaborate on (.*)\.$'))[1],
+        'chart', (regexp_match(content, '^(.*) invited you to collaborate on (.*)\.$'))[2]
+    )
+WHERE title = 'Collaboration invite' AND content ~ '^.* invited you to collaborate on .*\.$';
+
+ALTER TABLE notifications ADD CONSTRAINT notifications_severity_check
+    CHECK (severity IN ('critical', 'important', 'moderate', 'informational'));
+ALTER TABLE notifications ADD CONSTRAINT notifications_title_check
+    CHECK (template IS NOT NULL OR title IS NOT NULL);
+
+CREATE INDEX idx_notifications_unread_critical ON notifications USING btree (user_id)
+    WHERE (NOT COALESCE(is_read, false) AND severity = 'critical');

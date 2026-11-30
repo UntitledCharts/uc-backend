@@ -113,7 +113,7 @@ class ChartRow(BaseModel):
         notice: Moderator notice for the owner, until the chart goes public.
         rating: Difficulty rating.
         status: Visibility.
-        chart_tier: Staff tier: 0 not picked, 1 staff pick.
+        chart_tier: Staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
         like_count: Likes.
         comment_count: Comments, including deleted ones.
         log_like_score: Time-decayed like score.
@@ -196,7 +196,7 @@ class ChartFilters:
         owned_by: Only charts of this owner.
         owner_handle: Only charts owned by, or crediting, the account with this handle.
         credited_account: Only charts crediting this account as a collaborator.
-        chart_tier: Only charts of this staff tier.
+        chart_tiers: Only these staff tiers, empty for none, None for any.
         min_rating: Lowest rating level, inclusive.
         max_rating: Highest rating level, inclusive.
         tag_query: Official tag expression the charts must match.
@@ -223,7 +223,7 @@ class ChartFilters:
     owned_by: str | None = None
     owner_handle: int | None = None
     credited_account: str | None = None
-    chart_tier: int | None = None
+    chart_tiers: frozenset[int] | None = None
     min_rating: int | None = None
     max_rating: int | None = None
     tag_query: TagExpression | None = None
@@ -309,7 +309,26 @@ _count_cache = CountCache()
 
 RANDOM_CACHE_SECONDS = 5.0
 
-_random_cache: dict[tuple[int, int | None], tuple[float, list["ChartRow"]]] = {}
+_random_cache: dict[tuple[int, frozenset[int] | None], tuple[float, list["ChartRow"]]] = {}
+
+
+STAFF_PICK_TIER = 1
+SPOTLIGHT_TIER = 2
+
+
+def tier_condition(query: QueryBuilder, tiers: frozenset[int]) -> str:
+    """Filter by staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
+
+    Args:
+        query: Query to add the parameter to.
+        tiers: Tiers to keep, none keeps nothing.
+
+    Returns:
+        str: The SQL condition.
+    """
+    if not tiers:
+        return "false"
+    return f"c.chart_tier = ANY({query.param(sorted(tiers))}::integer[])"
 
 
 def like_pattern(text: str) -> str:
@@ -446,8 +465,8 @@ async def list_charts(
                   AND 'credit' = ANY (ccr.permissions)
             )"""
         )
-    if filters.chart_tier is not None:
-        query.where(f"c.chart_tier = {query.param(filters.chart_tier)}")
+    if filters.chart_tiers is not None:
+        query.where(tier_condition(query, filters.chart_tiers))
     if filters.min_rating is not None:
         query.where(f"c.rating >= {query.param(filters.min_rating)}")
     if filters.max_rating is not None:
@@ -562,7 +581,7 @@ async def list_charts(
 
 
 async def random_charts(
-    connection: Connection, count: int, viewer_id: str | None, chart_tier: int | None
+    connection: Connection, count: int, viewer_id: str | None, chart_tiers: frozenset[int] | None
 ) -> list[ChartRow]:
     """Pick random public charts, reusing the same pick per worker for a few seconds.
 
@@ -570,12 +589,12 @@ async def random_charts(
         connection: Database connection.
         count: Charts to return.
         viewer_id: Viewer whose likes are reported.
-        chart_tier: Only charts of this staff tier.
+        chart_tiers: Only these staff tiers, empty for none, None for any.
 
     Returns:
         list[ChartRow]: The charts.
     """
-    key = (count, chart_tier)
+    key = (count, chart_tiers)
     cached = _random_cache.get(key)
     if cached is not None and cached[0] >= time.monotonic():
         rows = cached[1]
@@ -584,8 +603,8 @@ async def random_charts(
         query.where("c.status = 'PUBLIC'")
         query.where("c.deleted_at IS NULL")
         query.where("a.deleted_at IS NULL")
-        if chart_tier is not None:
-            query.where(f"c.chart_tier = {query.param(chart_tier)}")
+        if chart_tiers is not None:
+            query.where(tier_condition(query, chart_tiers))
         limit = query.param(count)
         rows = await fetch_all(
             connection,
@@ -757,6 +776,22 @@ async def list_charts_to_purge(connection: Connection, grace_days: int, limit: i
         limit,
     )
     return [record["id"] for record in records]
+
+
+async def lock_chart_tier(connection: Connection, chart_id: str) -> int | None:
+    """Lock a chart's row until the transaction ends, reading its staff tier.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        int | None: The tier, or None when the chart doesn't exist.
+    """
+    value = await fetch_value(
+        connection, "SELECT chart_tier FROM charts WHERE id = $1 FOR UPDATE", chart_id
+    )
+    return None if value is None else int(value)
 
 
 async def set_chart_tier(connection: Connection, chart_id: str, tier: int) -> int | None:

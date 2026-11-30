@@ -24,7 +24,7 @@ from app.database.charts import ChartFilters, SortBy
 from app.database.core import Connection
 from app.errors import ApiError, bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
-from app.services import audio, chart_files, conversion_runner, purge, staff_log
+from app.services import audio, chart_files, conversion_runner, notify, purge, staff_log
 from app.services.chart_access import (
     ChartAccess,
     check_chart_id,
@@ -46,8 +46,9 @@ from app.tags import (
 
 router = APIRouter(prefix="/v1/charts", tags=["charts"])
 
-MAX_CHART_TIER = 1
-ChartTier = Annotated[int | None, Query(ge=0, le=MAX_CHART_TIER)]
+MAX_CHART_TIER = 2
+# comma-separated staff tiers, empty for none: 0 not picked, 1 staff pick, 2 Spotlight Chart
+ChartTiers = Annotated[str | None, Query(max_length=20)]
 ListStatus = Literal["PUBLIC", "PUBLIC_MINE", "UNLISTED", "PRIVATE", "ALL"]
 BIGINT_MIN = -(2**63)
 BIGINT_MAX = 2**63 - 1
@@ -183,7 +184,7 @@ class TierBody(schemas.Schema):
     """New staff tier.
 
     Attributes:
-        tier: 0 not picked, 1 staff pick.
+        tier: 0 not picked, 1 staff pick, 2 Spotlight Chart (needs chart.force_spotlight).
     """
 
     tier: int = Field(ge=0, le=MAX_CHART_TIER)
@@ -385,6 +386,26 @@ def check_rating(context: AppContext, rating: Decimal | int) -> None:
     exponent = value.normalize().as_tuple().exponent
     if isinstance(exponent, int) and -exponent > limits.decimal_places:
         raise bad_request("error.chart.rating_precision", decimal_places=limits.decimal_places)
+
+
+def parse_tiers(value: str | None) -> frozenset[int] | None:
+    """Read a comma-separated staff tier filter.
+
+    Args:
+        value: Submitted tiers, empty for none, None for any.
+
+    Returns:
+        frozenset[int] | None: The tiers, None for no filter.
+    """
+    if value is None:
+        return None
+    try:
+        tiers = frozenset(int(part) for part in value.split(",") if part.strip())
+    except ValueError:
+        raise bad_request("error.chart.invalid_tiers") from None
+    if any(tier < 0 or tier > MAX_CHART_TIER for tier in tiers):
+        raise bad_request("error.chart.invalid_tiers")
+    return tiers
 
 
 def parse_json_form(model: type[schemas.Schema], data: str) -> schemas.Schema:
@@ -592,7 +613,7 @@ async def list_charts(
     principal: Annotated[Principal, Depends(auth())],
     page: Annotated[int, Query(ge=0, le=1000000)] = 0,
     status: ListStatus = "PUBLIC",
-    chart_tier: ChartTier = None,
+    chart_tiers: ChartTiers = None,
     min_rating: int | None = None,
     max_rating: int | None = None,
     tag_query: str | None = None,
@@ -620,7 +641,8 @@ async def list_charts(
         page: Zero-based page.
         status: PUBLIC, or the caller's own PUBLIC_MINE, UNLISTED, PRIVATE or ALL charts; with
             owner_handle, staff who see hidden charts get that owner's charts of this status.
-        chart_tier: Only charts of this staff tier: 0 not picked, 1 staff pick.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
         min_rating: Lowest rating level.
         max_rating: Highest rating level.
         tag_query: JSON official tag expression, such as
@@ -646,7 +668,7 @@ async def list_charts(
     """
     filters = ChartFilters(
         status=(None if status == "ALL" else ("PUBLIC" if status == "PUBLIC_MINE" else status)),
-        chart_tier=chart_tier,
+        chart_tiers=parse_tiers(chart_tiers),
         min_rating=min_rating,
         max_rating=max_rating,
         tag_query=read_tag_query(tag_query),
@@ -699,14 +721,15 @@ async def list_charts(
 async def random_charts(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth())],
-    chart_tier: ChartTier = None,
+    chart_tiers: ChartTiers = None,
 ) -> list[schemas.Chart]:
     """Pick random public charts.
 
     Args:
         context: App context.
         principal: The caller.
-        chart_tier: Only charts of this staff tier: 0 not picked, 1 staff pick.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
 
     Returns:
         list[schemas.Chart]: The charts.
@@ -716,7 +739,7 @@ async def random_charts(
             connection,
             context.constants.charts.random_count,
             principal.sonolus_id,
-            chart_tier,
+            parse_tiers(chart_tiers),
         )
     return [present.chart(row, context.storage) for row in rows]
 
@@ -730,7 +753,7 @@ async def review_queue(
     max_rating: int | None = None,
     tag_query: str | None = None,
     difficulty: Difficulty | None = None,
-    chart_tier: ChartTier = None,
+    chart_tiers: ChartTiers = None,
 ) -> schemas.Page[schemas.Chart]:
     """List public charts nobody has reviewed yet, oldest publish first.
 
@@ -742,7 +765,8 @@ async def review_queue(
         max_rating: Highest rating level.
         tag_query: JSON official tag expression, as in the chart listing.
         difficulty: Only charts of this difficulty; any difficulty, or none, when left out.
-        chart_tier: Only charts of this staff tier: 0 not picked, 1 staff pick.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
 
     Returns:
         schemas.Page[schemas.Chart]: The page.
@@ -751,7 +775,7 @@ async def review_queue(
     filters = ChartFilters(
         status="PUBLIC",
         unreviewed=True,
-        chart_tier=chart_tier,
+        chart_tiers=parse_tiers(chart_tiers),
         min_rating=min_rating,
         max_rating=max_rating,
         tag_query=read_tag_query(tag_query),
@@ -1205,6 +1229,17 @@ async def edit_chart(
                         {column: new for column, (_, new) in staff_changes.items()}, default=str
                     ),
                 )
+                await notify.send(
+                    connection,
+                    principal.sonolus_id,
+                    locked.author,
+                    "chart_metadata",
+                    {
+                        "chart": values.get("title", locked.title),
+                        "chart_id": chart.id,
+                        "fields": [METADATA_COLUMNS[column] for column in staff_changes],
+                    },
+                )
     except BaseException:
         await release_cooldown(context, editor_id, cooldown)
         if uploaded:
@@ -1259,6 +1294,14 @@ async def delete_chart(
                 json.dumps({"title": access.chart.title, "owner": access.chart.author}),
                 None,
             )
+            if not access.is_owner:
+                await notify.send(
+                    connection,
+                    principal.sonolus_id,
+                    access.chart.author,
+                    "chart_deleted",
+                    {"chart": access.chart.title},
+                )
         return Response(status_code=204)
     async with context.database.transaction() as connection:
         deleted_at = await charts_db.soft_delete(connection, chart_id)
@@ -1272,6 +1315,13 @@ async def delete_chart(
                 chart_id,
                 None,
                 "soft_deleted",
+            )
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "chart_deleted",
+                {"chart": access.chart.title, "chart_id": chart_id},
             )
     return Response(status_code=204)
 
@@ -1496,6 +1546,24 @@ async def set_visibility(
                 by_staff,
                 notice if sets_notice else None,
             )
+        if (
+            by_staff
+            and change.status != "PUBLIC"
+            and (change.previous_status != change.status or notice_changed)
+        ):
+            current_notice = notice if sets_notice else access.chart.notice
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "chart_visibility",
+                {
+                    "chart": access.chart.title,
+                    "chart_id": chart_id,
+                    "status": change.status,
+                    **({"notice": current_notice} if current_notice else {}),
+                },
+            )
         if schedule is not None:
             await visibility_changes_db.record_schedule_change(
                 connection,
@@ -1687,7 +1755,7 @@ async def set_chart_tier(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Set a chart's staff tier, such as staff picking it.
+    """Set a chart's staff tier; a Spotlight Chart only leaves Spotlight through removal nominations.
 
     Args:
         chart_id: Chart id.
@@ -1699,12 +1767,17 @@ async def set_chart_tier(
         Response: Empty response.
     """
     principal.require_permission("chart.tier")
+    if body.tier >= charts_db.SPOTLIGHT_TIER:
+        principal.require_permission("chart.force_spotlight")
     async with context.database.transaction() as connection:
         access = await load_chart(connection, principal, chart_id)
         await require_outranks_owner(connection, access)
-        previous = await charts_db.set_chart_tier(connection, chart_id, body.tier)
+        previous = await charts_db.lock_chart_tier(connection, chart_id)
         if previous is None:
             raise not_found("error.chart.not_found")
+        if previous >= charts_db.SPOTLIGHT_TIER > body.tier:
+            raise conflict("error.chart.spotlight_locked")
+        await charts_db.set_chart_tier(connection, chart_id, body.tier)
         await staff_log.record(
             context,
             connection,
@@ -1715,7 +1788,17 @@ async def set_chart_tier(
             str(previous),
             str(body.tier),
         )
-    if body.tier >= 1 and previous == 0:
+        if body.tier >= 1 and previous == 0:
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "staff_pick",
+                {"chart": access.chart.title, "chart_id": chart_id},
+            )
+    if body.tier >= charts_db.SPOTLIGHT_TIER > previous:
+        context.discord.spotlight(present.discord_chart(access.chart, context.storage))
+    elif body.tier >= 1 and previous == 0:
         context.discord.staff_pick(present.discord_chart(access.chart, context.storage))
     return Response(status_code=204)
 

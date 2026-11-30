@@ -1,0 +1,15 @@
+{
+    "title": "v1 Skin 01",
+    "subtitle": "Next RUSH+",
+    "author": "Hyeon2#7895",
+    "description": "",
+    "settings": {
+        "engines": [
+            "NextRUSH_P"
+        ],
+        "themes": [
+            "v1 Skin 1"
+        ],
+        "locale": null
+    }
+}

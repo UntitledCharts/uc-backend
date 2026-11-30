@@ -4,7 +4,7 @@ import asyncio
 from app.database import accounts as accounts_db
 from app.database import oauth as oauth_db
 from app.database import sessions as sessions_db
-from app.services import account_collaborations
+from app.services import account_collaborations, notify
 from scripts._common import (
     ADMIN_KEY,
     account_label,
@@ -96,6 +96,14 @@ async def run(args: argparse.Namespace) -> None:
                     str(previous),
                     "True",
                 )
+                if not previous:
+                    await notify.send(
+                        connection,
+                        None,
+                        sonolus_id,
+                        "account_banned",
+                        {"deletion": not args.no_delete},
+                    )
     if args.unban:
         print(
             f"Unbanned {account_label(account)} (was banned: {previous}); "

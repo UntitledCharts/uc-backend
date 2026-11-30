@@ -134,7 +134,7 @@ async def site_image(
         title = subtitle = None
     async with context.database.connection() as connection:
         picks, _ = await charts_db.list_charts(
-            connection, ChartFilters(chart_tier=1), 0, STAFF_PICK_JACKETS
+            connection, ChartFilters(chart_tiers=frozenset({1, 2})), 0, STAFF_PICK_JACKETS
         )
     keys = [jacket_key(chart) for chart in picks]
 

@@ -77,6 +77,27 @@ async def get_collaborator(
     )
 
 
+async def collaborating_on(
+    connection: Connection, sonolus_id: str, chart_ids: list[str]
+) -> set[str]:
+    """Find which of these charts an account collaborates on.
+
+    Args:
+        connection: Database connection.
+        sonolus_id: Account id.
+        chart_ids: Chart ids.
+
+    Returns:
+        set[str]: The chart ids it collaborates on.
+    """
+    records = await connection.fetch(
+        "SELECT chart_id FROM chart_collaborators WHERE sonolus_id = $1 AND chart_id = ANY($2::text[])",
+        sonolus_id,
+        chart_ids,
+    )
+    return {record["chart_id"] for record in records}
+
+
 async def list_collaborators(connection: Connection, chart_id: str) -> list[CollaboratorRow]:
     """List a chart's collaborators.
 
@@ -148,42 +169,61 @@ async def create_invite(
     sonolus_id: str,
     permissions: list[str],
     invited_by: str | None,
-) -> tuple[UUID, bool]:
+    expiry_days: int,
+) -> tuple[UUID, bool, datetime]:
     """Invite an account, replacing any pending invite to the same chart.
 
+    An expired invite counts as gone, so inviting again makes a new one.
+
     Args:
-        connection: Database connection.
+        connection: Database connection inside a transaction.
         chart_id: Chart id.
         sonolus_id: Invited account id.
         permissions: Chart permissions offered.
         invited_by: Inviting account id.
+        expiry_days: Days an invite works for.
 
     Returns:
-        tuple[UUID, bool]: Invite id, and whether the invite is new rather than a replaced one.
+        tuple[UUID, bool, datetime]: Invite id, whether the invite is new rather than a replaced
+            one, and when it expires.
     """
+    await connection.execute(
+        """
+        DELETE FROM chart_collaborator_invites
+        WHERE chart_id = $1 AND sonolus_id = $2
+            AND created_at <= CURRENT_TIMESTAMP - make_interval(days => $3)
+        """,
+        chart_id,
+        sonolus_id,
+        expiry_days,
+    )
     record = await connection.fetchrow(
         """
         INSERT INTO chart_collaborator_invites (chart_id, sonolus_id, permissions, invited_by)
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (chart_id, sonolus_id) DO UPDATE
         SET permissions = EXCLUDED.permissions, invited_by = EXCLUDED.invited_by, created_at = CURRENT_TIMESTAMP
-        RETURNING id, (xmax = 0) AS created
+        RETURNING id, (xmax = 0) AS created, created_at + make_interval(days => $5) AS expires_at
         """,
         chart_id,
         sonolus_id,
         sorted(set(permissions)),
         invited_by,
+        expiry_days,
     )
     assert record is not None
-    return record["id"], bool(record["created"])
+    return record["id"], bool(record["created"]), record["expires_at"]
 
 
-async def list_invites_for_account(connection: Connection, sonolus_id: str) -> list[InviteRow]:
-    """List the invites an account received.
+async def list_invites_for_account(
+    connection: Connection, sonolus_id: str, expiry_days: int
+) -> list[InviteRow]:
+    """List the invites an account received that haven't expired.
 
     Args:
         connection: Database connection.
         sonolus_id: Invited account id.
+        expiry_days: Days an invite works for.
 
     Returns:
         list[InviteRow]: The invites, newest first.
@@ -194,19 +234,23 @@ async def list_invites_for_account(connection: Connection, sonolus_id: str) -> l
         """
         SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
         FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
-        WHERE i.sonolus_id = $1 AND c.deleted_at IS NULL
+        WHERE i.sonolus_id = $1 AND c.deleted_at IS NULL AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
         sonolus_id,
+        expiry_days,
     )
 
 
-async def list_invites_for_chart(connection: Connection, chart_id: str) -> list[InviteRow]:
-    """List a chart's pending invites.
+async def list_invites_for_chart(
+    connection: Connection, chart_id: str, expiry_days: int
+) -> list[InviteRow]:
+    """List a chart's pending invites that haven't expired.
 
     Args:
         connection: Database connection.
         chart_id: Chart id.
+        expiry_days: Days an invite works for.
 
     Returns:
         list[InviteRow]: The invites, newest first.
@@ -217,23 +261,27 @@ async def list_invites_for_chart(connection: Connection, chart_id: str) -> list[
         """
         SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
         FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
-        WHERE i.chart_id = $1
+        WHERE i.chart_id = $1 AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
         chart_id,
+        expiry_days,
     )
 
 
-async def take_invite(connection: Connection, invite_id: UUID, sonolus_id: str) -> InviteRow | None:
-    """Delete an invite addressed to an account and return it.
+async def take_invite(
+    connection: Connection, invite_id: UUID, sonolus_id: str, expiry_days: int
+) -> InviteRow | None:
+    """Delete an invite addressed to an account and return it, unless it had expired.
 
     Args:
         connection: Database connection.
         invite_id: Invite id.
         sonolus_id: Account the invite must be addressed to.
+        expiry_days: Days an invite works for.
 
     Returns:
-        InviteRow | None: The invite, or None.
+        InviteRow | None: The invite, or None when there was none or it had expired.
     """
     return await fetch_one(
         connection,
@@ -244,9 +292,11 @@ async def take_invite(connection: Connection, invite_id: UUID, sonolus_id: str) 
         )
         SELECT t.id, t.chart_id, c.title AS chart_title, t.sonolus_id, t.permissions, t.invited_by, t.created_at
         FROM taken t JOIN charts c ON c.id = t.chart_id
+        WHERE t.created_at > CURRENT_TIMESTAMP - make_interval(days => $3)
         """,
         invite_id,
         sonolus_id,
+        expiry_days,
     )
 
 

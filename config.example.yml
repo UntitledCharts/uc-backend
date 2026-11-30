@@ -49,6 +49,8 @@ discord:
     comments: ""
     staff_actions: ""
     reviews: ""  # reviews added and removed from the review queue
+    reports: ""  # new reports of charts, comments and replays
+    spotlights: ""  # charts that became Spotlight Charts
 
 connections:
   discord:

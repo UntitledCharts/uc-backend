@@ -164,7 +164,7 @@ CREATE TABLE account_permissions (
     permission text NOT NULL,
     granted_by text,
     granted_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT account_permissions_permission_check CHECK ((permission = ANY (ARRAY['chart.visibility'::text, 'chart.delete'::text, 'chart.restore'::text, 'chart.hard_delete'::text, 'chart.view_hidden'::text, 'chart.tier'::text, 'chart.review'::text, 'chart.metadata'::text, 'comment.delete'::text, 'leaderboard.delete'::text, 'notification.send'::text, 'staff.log'::text, 'account.ban'::text, 'account.delete'::text, 'staff.manage'::text, 'badge.manage'::text, 'account.hard_delete'::text, 'role.mod'::text, 'role.admin'::text, 'role.superadmin'::text])))
+    CONSTRAINT account_permissions_permission_check CHECK ((permission = ANY (ARRAY['chart.visibility'::text, 'chart.delete'::text, 'chart.restore'::text, 'chart.hard_delete'::text, 'chart.view_hidden'::text, 'chart.tier'::text, 'chart.force_spotlight'::text, 'chart.review'::text, 'chart.metadata'::text, 'comment.delete'::text, 'leaderboard.delete'::text, 'notification.send'::text, 'report.manage'::text, 'staff.log'::text, 'account.ban'::text, 'account.delete'::text, 'staff.manage'::text, 'badge.manage'::text, 'account.hard_delete'::text, 'resources.moderate'::text, 'resources.official'::text, 'role.mod'::text, 'role.admin'::text, 'role.superadmin'::text])))
 );
 
 CREATE TABLE account_settings (
@@ -346,10 +346,15 @@ ALTER SEQUENCE leaderboards_id_seq OWNED BY leaderboards.id;
 CREATE TABLE notifications (
     id integer NOT NULL,
     user_id text,
-    title text NOT NULL,
+    title text,
     content text,
     is_read boolean DEFAULT false,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
+    template text,
+    params jsonb DEFAULT '{}'::jsonb NOT NULL,
+    severity text DEFAULT 'moderate'::text NOT NULL,
+    CONSTRAINT notifications_severity_check CHECK ((severity = ANY (ARRAY['critical'::text, 'important'::text, 'moderate'::text, 'informational'::text]))),
+    CONSTRAINT notifications_title_check CHECK (((template IS NOT NULL) OR (title IS NOT NULL)))
 );
 
 CREATE SEQUENCE notifications_id_seq
@@ -452,6 +457,48 @@ CREATE SEQUENCE promotions_id_seq
 
 ALTER SEQUENCE promotions_id_seq OWNED BY promotions.id;
 
+CREATE TABLE reports (
+    id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+    target_type text NOT NULL,
+    chart_id text,
+    comment_id integer,
+    record_id integer,
+    resource_id uuid,
+    reporter_id text,
+    reason text,
+    explanation text,
+    status text DEFAULT 'open'::text NOT NULL,
+    resolver_id text,
+    note text,
+    resolved_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT reports_status_check CHECK ((status = ANY (ARRAY['open'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT reports_target_check CHECK (((target_type = 'resource'::text) = (chart_id IS NULL))),
+    CONSTRAINT reports_target_type_check CHECK ((target_type = ANY (ARRAY['chart'::text, 'comment'::text, 'replay'::text, 'resource'::text])))
+);
+
+CREATE TABLE resources (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    name text NOT NULL,
+    official boolean DEFAULT false NOT NULL,
+    owner_id text,
+    author text,
+    version integer NOT NULL,
+    title text NOT NULL,
+    subtitle text DEFAULT ''::text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    files jsonb NOT NULL,
+    settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT resources_author_check CHECK ((official OR (author IS NULL))),
+    CONSTRAINT resources_engine_check CHECK ((official OR (kind <> 'engine'::text))),
+    CONSTRAINT resources_kind_check CHECK ((kind = ANY (ARRAY['engine'::text, 'skin'::text, 'particle'::text, 'effect'::text]))),
+    CONSTRAINT resources_name_check CHECK ((name ~ '^[A-Za-z0-9_-]{1,64}$'::text)),
+    CONSTRAINT resources_owner_check CHECK ((official = (owner_id IS NULL)))
+);
+
 CREATE TABLE sessions (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     sonolus_id text NOT NULL,
@@ -460,6 +507,13 @@ CREATE TABLE sessions (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     CONSTRAINT sessions_type_check CHECK ((type = ANY (ARRAY['game'::text, 'website'::text])))
+);
+
+CREATE TABLE spotlight_nominations (
+    chart_id text NOT NULL,
+    nominator_id text NOT NULL,
+    removal boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
 
 CREATE TABLE staff_actions (
@@ -580,11 +634,23 @@ ALTER TABLE ONLY promotion_views
 ALTER TABLE ONLY promotions
     ADD CONSTRAINT promotions_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY resources
+    ADD CONSTRAINT resources_kind_name_key UNIQUE (kind, name);
+
+ALTER TABLE ONLY resources
+    ADD CONSTRAINT resources_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY sessions
     ADD CONSTRAINT sessions_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY sessions
     ADD CONSTRAINT sessions_token_hash_key UNIQUE (token_hash);
+
+ALTER TABLE ONLY spotlight_nominations
+    ADD CONSTRAINT spotlight_nominations_pkey PRIMARY KEY (chart_id, removal, nominator_id);
 
 ALTER TABLE ONLY staff_actions
     ADD CONSTRAINT staff_actions_pkey PRIMARY KEY (id);
@@ -663,6 +729,8 @@ CREATE INDEX idx_leaderboards_public_created_at ON leaderboards USING btree (cre
 
 CREATE INDEX idx_leaderboards_submitter ON leaderboards USING btree (submitter);
 
+CREATE INDEX idx_notifications_unread_critical ON notifications USING btree (user_id) WHERE ((NOT COALESCE(is_read, false)) AND (severity = 'critical'::text));
+
 CREATE INDEX idx_notifications_user_id ON notifications USING btree (user_id, created_at DESC);
 
 CREATE INDEX idx_oauth_apps_owner ON oauth_apps USING btree (owner_id);
@@ -687,9 +755,21 @@ CREATE INDEX idx_promotion_views_created_at ON promotion_views USING btree (crea
 
 CREATE INDEX idx_promotions_active ON promotions USING btree (chart_id) WHERE (cancelled = false);
 
+CREATE INDEX idx_reports_chart ON reports USING btree (chart_id, created_at);
+
+CREATE INDEX idx_reports_open ON reports USING btree (created_at) WHERE (status = 'open'::text);
+
+CREATE UNIQUE INDEX idx_reports_open_target ON reports USING btree (reporter_id, target_type, chart_id, COALESCE(comment_id, 0), COALESCE(record_id, 0)) WHERE ((status = 'open'::text) AND ((target_type = 'chart'::text) OR (comment_id IS NOT NULL) OR (record_id IS NOT NULL)));
+
+CREATE UNIQUE INDEX idx_reports_open_resource ON reports USING btree (reporter_id, resource_id) WHERE ((status = 'open'::text) AND (resource_id IS NOT NULL));
+
+CREATE INDEX idx_resources_owner ON resources USING btree (owner_id);
+
 CREATE INDEX idx_sessions_account_type ON sessions USING btree (sonolus_id, type, expires_at);
 
 CREATE INDEX idx_sessions_expires_at ON sessions USING btree (expires_at);
+
+CREATE INDEX idx_spotlight_nominations_nominator ON spotlight_nominations USING btree (nominator_id);
 
 CREATE INDEX idx_staff_actions_actor ON staff_actions USING btree (actor_id);
 
@@ -809,8 +889,35 @@ ALTER TABLE ONLY promotion_viewers
 ALTER TABLE ONLY promotion_views
     ADD CONSTRAINT promotion_views_promotion_id_fkey FOREIGN KEY (promotion_id) REFERENCES promotions(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_record_id_fkey FOREIGN KEY (record_id) REFERENCES leaderboards(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_reporter_id_fkey FOREIGN KEY (reporter_id) REFERENCES accounts(sonolus_id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_resolver_id_fkey FOREIGN KEY (resolver_id) REFERENCES accounts(sonolus_id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY reports
+    ADD CONSTRAINT reports_resource_id_fkey FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY resources
+    ADD CONSTRAINT resources_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY sessions
     ADD CONSTRAINT sessions_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY spotlight_nominations
+    ADD CONSTRAINT spotlight_nominations_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY spotlight_nominations
+    ADD CONSTRAINT spotlight_nominations_nominator_id_fkey FOREIGN KEY (nominator_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY staff_actions
     ADD CONSTRAINT staff_actions_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES accounts(sonolus_id) ON DELETE SET NULL;

@@ -68,6 +68,15 @@ IRREVERSIBLE_ACTIONS = {
     "notice",
     "review",
     "unreview",
+    "report_resolve",
+    "report_dismiss",
+    "spotlight_nominate",
+    "spotlight_withdraw",
+    "spotlight_removal_nominate",
+    "spotlight_removal_withdraw",
+    "resource_edit",
+    "resource_files",
+    "resource_delete",
 }
 
 RollbackFunction = Callable[[asyncpg.Connection, asyncpg.Record], Awaitable[Outcome]]

@@ -24,6 +24,12 @@ text:
     notice: 1000  # moderator notice shown to the owner until the chart goes public
     notification_title: 200
     notification_content: 4000
+    report_explanation: 1000  # reporter's own words, optional except for replays
+    report_note: 1000  # staff note when closing a report
+    resource_title: 100
+    resource_subtitle: 100
+    resource_description: 2000
+    resource_author: 100  # free-text credit on official resources
   max_tags: 5
 
 rating:
@@ -47,6 +53,8 @@ charts:
   min_public_chart_seconds: 15  # public charts need their last note at least this many seconds in
   long_chart_seconds: 180  # charts with their last note later than this get the long tag
   short_chart_seconds: 60  # charts with their last note earlier than this get the short tag
+  invite_expiry_days: 7  # collaboration invites stop working this long after they're sent
+  spotlight_nominations: 3  # staff nominations that make a chart a Spotlight Chart, or remove it; changing it leaves current Spotlight Charts as they are
 
 audio:
   vbr_probe_seconds: 10  # seconds sampled to detect VBR mp3
@@ -92,6 +100,24 @@ leaderboards:
 
 staff_actions:
   page_size: 50
+
+reports:
+  page_size: 20
+  max_open_per_account: 20  # open reports one account may have at once
+  chart_reasons: [inappropriate, stolen, official, incomplete, broken, wrong_info, missing_tag, other]  # client strings name each one
+  comment_reasons: [harassment, hate, spam, inappropriate, other]
+  resource_reasons: [inappropriate, stolen, broken, other]  # community skins, particles and effects
+
+resources:
+  page_size: 20
+  uploads_open: false  # temporary until community uploads open; false answers every change to community resources with 400 error.resource.uploads_closed, reading stays open
+  max_file_size: 20971520  # 20 MiB per resource file
+  max_decompressed_size: 67108864  # 64 MiB unpacked, the engine's play data is about 17 MiB
+  versions:  # decided by Sonolus, not us; a resource takes these whenever its files are uploaded
+    engine: 13
+    skin: 4
+    particle: 3
+    effect: 5
 
 promotions:
   view_window_hours: 24  # a viewer counts once per promotion per window; view codes last this long

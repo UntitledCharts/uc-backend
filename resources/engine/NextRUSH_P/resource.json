@@ -1,0 +1,26 @@
+{
+    "title": "NextRUSH+",
+    "subtitle": "NextSEKAI R+",
+    "author": "NextSEKAI R+",
+    "description": "\nPerspective-lane rhythm game for Sonolus\n\nhttps://github.com/UntitledCharts/sonolus-next-rush-engine\nv2.19.1",
+    "settings": {
+        "skin": "NR-V3-S1-JP",
+        "skin_locales": {
+            "en": "NR-V3-S1-EN"
+        },
+        "effect": "coconut-next-sekai-1",
+        "particle": "toasted-bread-st",
+        "background": "PLEASE-SELECT",
+        "sort_order": 1.0,
+        "can_be_ranked": true,
+        "unrankable_options": [],
+        "standard_rankable_options": [
+            "#SPEED"
+        ],
+        "config_overrides": {
+            "Forced Fever Chance": {
+                "def": 1
+            }
+        }
+    }
+}

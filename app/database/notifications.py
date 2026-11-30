@@ -1,8 +1,11 @@
+import json
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.database.core import Connection, fetch_all, fetch_one
+from app.notifications import KIND_TEMPLATES, NotificationKind, Severity
 
 
 class NotificationRow(BaseModel):
@@ -11,33 +14,65 @@ class NotificationRow(BaseModel):
     Attributes:
         id: Notification id.
         user_id: Recipient account id.
-        title: Title.
-        content: Body text.
+        template: Template key clients render, None for a custom notification.
+        params: Values the template fills in.
+        severity: How urgent it is.
+        title: Custom title, None for a template notification.
+        content: Custom body text.
         is_read: Whether the recipient read it.
         created_at: Sending time.
     """
 
     id: int
     user_id: str
-    title: str
+    template: str | None = None
+    params: dict[str, Any] = {}
+    severity: Severity
+    title: str | None = None
     content: str | None = None
     is_read: bool = False
     created_at: datetime
 
+    @field_validator("params", mode="before")
+    @classmethod
+    def _decode_params(cls, value: object) -> object:
+        """Decode the params column, which arrives as JSON text.
 
-COLUMNS = "id, user_id, title, content, COALESCE(is_read, false) AS is_read, created_at"
+        Args:
+            value: Stored value.
+
+        Returns:
+            object: The decoded object.
+        """
+        return json.loads(value) if isinstance(value, str) else value
+
+
+COLUMNS = (
+    "id, user_id, template, params, severity, title, content, "
+    "COALESCE(is_read, false) AS is_read, created_at"
+)
 
 
 async def create_notification(
-    connection: Connection, user_id: str, title: str, content: str | None
+    connection: Connection,
+    user_id: str,
+    severity: Severity,
+    *,
+    template: str | None = None,
+    params: dict[str, Any] | None = None,
+    title: str | None = None,
+    content: str | None = None,
 ) -> NotificationRow | None:
-    """Send a notification.
+    """Send a notification, either from a template or with custom text.
 
     Args:
         connection: Database connection.
         user_id: Recipient account id.
-        title: Title.
-        content: Body text.
+        severity: How urgent it is.
+        template: Template key clients render.
+        params: Values the template fills in.
+        title: Custom title.
+        content: Custom body text.
 
     Returns:
         NotificationRow | None: The notification, or None when the recipient doesn't exist.
@@ -46,18 +81,55 @@ async def create_notification(
         connection,
         NotificationRow,
         f"""
-        INSERT INTO notifications (user_id, title, content)
-        SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM accounts WHERE sonolus_id = $1)
+        INSERT INTO notifications (user_id, severity, template, params, title, content)
+        SELECT $1, $2, $3, $4::jsonb, $5, $6
+        WHERE EXISTS (SELECT 1 FROM accounts WHERE sonolus_id = $1)
         RETURNING {COLUMNS}
         """,
         user_id,
+        severity,
+        template,
+        json.dumps(params or {}),
         title,
         content,
     )
 
 
+def _filters(
+    kind: NotificationKind | None, severity: Severity | None, only_unread: bool
+) -> tuple[str, list[object]]:
+    """Build the conditions that follow ``user_id = $1``.
+
+    Args:
+        kind: Only this kind's templates, plus custom notifications for staff.
+        severity: Only this severity.
+        only_unread: Only unread notifications.
+
+    Returns:
+        tuple[str, list[object]]: The SQL, starting with AND, and its parameters from $2 on.
+    """
+    parts: list[str] = []
+    args: list[object] = []
+    if only_unread:
+        parts.append("COALESCE(is_read, false) = false")
+    if kind is not None:
+        args.append(sorted(KIND_TEMPLATES[kind]))
+        custom = "template IS NULL OR " if kind == "staff" else ""
+        parts.append(f"({custom}template = ANY(${len(args) + 1}::text[]))")
+    if severity is not None:
+        args.append(severity)
+        parts.append(f"severity = ${len(args) + 1}")
+    return "".join(f" AND {part}" for part in parts), args
+
+
 async def list_notifications(
-    connection: Connection, user_id: str, offset: int, limit: int, only_unread: bool
+    connection: Connection,
+    user_id: str,
+    offset: int,
+    limit: int,
+    only_unread: bool,
+    kind: NotificationKind | None = None,
+    severity: Severity | None = None,
 ) -> tuple[list[NotificationRow], int]:
     """List an account's notifications, newest first.
 
@@ -67,46 +139,71 @@ async def list_notifications(
         offset: Notifications skipped.
         limit: Most notifications returned.
         only_unread: Only unread notifications.
+        kind: Only this kind.
+        severity: Only this severity.
 
     Returns:
         tuple[list[NotificationRow], int]: The page and the total number of matches.
     """
-    unread_filter = "AND COALESCE(is_read, false) = false" if only_unread else ""
+    where, args = _filters(kind, severity, only_unread)
     total = await connection.fetchval(
-        f"SELECT COUNT(*) FROM notifications WHERE user_id = $1 {unread_filter}",
-        user_id,
+        f"SELECT COUNT(*) FROM notifications WHERE user_id = $1{where}", user_id, *args
     )
     rows = await fetch_all(
         connection,
         NotificationRow,
         f"""
         SELECT {COLUMNS} FROM notifications
-        WHERE user_id = $1 {unread_filter}
+        WHERE user_id = $1{where}
         ORDER BY created_at DESC, id DESC
-        LIMIT $2 OFFSET $3
+        LIMIT ${len(args) + 2} OFFSET ${len(args) + 3}
         """,
         user_id,
+        *args,
         limit,
         offset,
     )
     return rows, int(total or 0)
 
 
-async def unread_count(connection: Connection, user_id: str) -> int:
-    """Count an account's unread notifications.
+async def unread_counts(connection: Connection, user_id: str) -> tuple[int, int]:
+    """Count an account's unread notifications, and the critical ones among them.
 
     Args:
         connection: Database connection.
         user_id: Recipient account id.
 
     Returns:
-        int: Unread notifications.
+        tuple[int, int]: Unread notifications and unread critical notifications.
     """
-    count = await connection.fetchval(
-        "SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND COALESCE(is_read, false) = false",
+    row = await connection.fetchrow(
+        """
+        SELECT COUNT(*) AS unread, COUNT(*) FILTER (WHERE severity = 'critical') AS critical
+        FROM notifications WHERE user_id = $1 AND COALESCE(is_read, false) = false
+        """,
         user_id,
     )
-    return int(count or 0)
+    return (int(row["unread"]), int(row["critical"])) if row else (0, 0)
+
+
+async def read_all(
+    connection: Connection,
+    user_id: str,
+    kind: NotificationKind | None = None,
+    severity: Severity | None = None,
+) -> None:
+    """Mark an account's notifications read, optionally only one kind or severity.
+
+    Args:
+        connection: Database connection.
+        user_id: Recipient account id.
+        kind: Only this kind.
+        severity: Only this severity.
+    """
+    where, args = _filters(kind, severity, True)
+    await connection.execute(
+        f"UPDATE notifications SET is_read = true WHERE user_id = $1{where}", user_id, *args
+    )
 
 
 async def get_notification(

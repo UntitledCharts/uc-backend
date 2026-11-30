@@ -26,7 +26,10 @@ from app.routers import (
     me,
     oauth,
     og,
+    reports,
+    resources,
     sessions,
+    spotlight,
     tags,
 )
 from app.services.conversion_runner import ConversionChildren
@@ -122,6 +125,9 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
         tags,
         charts,
         chart_social,
+        reports,
+        spotlight,
+        resources,
         global_routes,
         oauth,
         og,

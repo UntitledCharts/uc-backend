@@ -8,9 +8,11 @@ from app.database.charts import ChartRow
 from app.database.comments import CommentRow
 from app.database.leaderboards import RecordRow
 from app.database.notifications import NotificationRow
+from app.database.resources import ResourceRow
 from app.database.reviews import ReviewRow, RevisionRow
 from app.database.visibility_changes import VisibilityChangeRow
 from app.models import schemas
+from app.services import resource_files
 from app.services.discord_bot import ChartSummary
 from app.services.storage import Storage
 
@@ -360,22 +362,66 @@ def comment(
     )
 
 
-def notification(row: NotificationRow, include_content: bool) -> schemas.Notification:
+def notification(row: NotificationRow) -> schemas.Notification:
     """Build a notification.
 
     Args:
         row: Notification row.
-        include_content: Whether to include the body text.
 
     Returns:
         schemas.Notification: The notification.
     """
     return schemas.Notification(
         id=row.id,
+        template=row.template,
+        params=row.params,
+        severity=row.severity,
         title=row.title,
-        content=row.content if include_content else None,
+        content=row.content,
         is_read=row.is_read,
         created_at=row.created_at,
+    )
+
+
+def resource(row: ResourceRow, storage: Storage, current_version: int) -> schemas.Resource:
+    """Build a resource with download locations for its files.
+
+    Args:
+        row: Resource row.
+        storage: Object storage.
+        current_version: Sonolus version its kind is on now.
+
+    Returns:
+        schemas.Resource: The resource.
+    """
+    prefix = resource_files.row_prefix(row)
+
+    def located(digest: str) -> schemas.ResourceFile:
+        return schemas.ResourceFile(hash=digest, url=storage.public_url(prefix + digest))
+
+    owner = (
+        schemas.AccountSummary(
+            id=row.owner_id, handle=row.owner_handle, username=row.owner_username
+        )
+        if row.owner_id and row.owner_handle is not None and row.owner_username is not None
+        else None
+    )
+    return schemas.Resource(
+        kind=row.kind,
+        name=row.name,
+        official=row.official,
+        outdated=row.version != current_version,
+        version=row.version,
+        title=row.title,
+        subtitle=row.subtitle,
+        description=row.description,
+        author=(row.author or "") if row.official else f"{row.owner_username}#{row.owner_handle}",
+        owner=owner,
+        thumbnail=located(row.files["thumbnail"]),
+        files={name: located(digest) for name, digest in row.files.items() if name != "thumbnail"},
+        settings=row.settings,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
     )
 
 

@@ -30,6 +30,8 @@ Channel = Literal[
     "comments",
     "staff_actions",
     "reviews",
+    "reports",
+    "spotlights",
 ]
 
 
@@ -416,6 +418,117 @@ class DiscordBot:
                     thumbnail=chart.jacket_url,
                     timestamp=True,
                 )
+            ],
+        )
+
+    def report_resource(
+        self,
+        kind: str,
+        name: str,
+        title: str,
+        author: str,
+        reason: str,
+        explanation: str | None,
+        reporter: str,
+        thumbnail: str,
+    ) -> None:
+        """Announce a new report of a community resource.
+
+        Args:
+            kind: skin, particle or effect.
+            name: Resource name.
+            title: Resource title.
+            author: Owner as ``username#handle``.
+            reason: Preset reason.
+            explanation: The reporter's own words.
+            reporter: The reporting account.
+            thumbnail: Public URL of its thumbnail.
+        """
+        lines = [
+            f"`{title}` (`{author}`)",
+            f"Reported: `{kind} {name}`",
+            f"Reason: `{reason}`",
+        ]
+        if explanation:
+            lines.append(f"Explanation: {escape_markdown(explanation[:1000])}")
+        lines.append(f"By `{reporter}`")
+        self.post(
+            "reports",
+            [
+                embed(
+                    title="New report",
+                    description="\n".join(lines),
+                    color="RED",
+                    thumbnail=thumbnail,
+                    timestamp=True,
+                )
+            ],
+        )
+
+    def report(
+        self,
+        chart: ChartSummary,
+        target: str,
+        reason: str | None,
+        explanation: str | None,
+        reporter: str,
+    ) -> None:
+        """Announce a new report.
+
+        Args:
+            chart: The reported chart, or the one the comment or replay is on.
+            target: What was reported, such as "comment #12".
+            reason: Preset reason, None for replays.
+            explanation: The reporter's own words.
+            reporter: The reporting account.
+        """
+        lines = [
+            f"`{chart.title}` (`{chart.charter}`)",
+            self.level_link(chart.chart_id),
+            f"Reported: `{target}`",
+        ]
+        if reason:
+            lines.append(f"Reason: `{reason}`")
+        if explanation:
+            lines.append(f"Explanation: {escape_markdown(explanation[:1000])}")
+        lines.append(f"By `{reporter}`")
+        self.post(
+            "reports",
+            [
+                embed(
+                    title="New report",
+                    description="\n".join(lines),
+                    color="RED",
+                    thumbnail=chart.jacket_url,
+                    timestamp=True,
+                )
+            ],
+        )
+
+    def spotlight(self, chart: ChartSummary) -> None:
+        """Announce a new Spotlight Chart.
+
+        Args:
+            chart: The chart that became a Spotlight Chart.
+        """
+        self.post(
+            "spotlights",
+            [
+                embed(
+                    description="## ✨ 新着 Spotlight Chart! / New Spotlight Chart!",
+                    color="PURPLE",
+                ),
+                embed(
+                    title=escape_markdown(chart.title),
+                    description=(
+                        f"- *{escape_markdown(chart.artists)}*\n"
+                        f"譜面作者 / Charted by: `{chart.charter}`\n\n"
+                        f"今すぐプレイ！ / Play it now!\n{self.level_link(chart.chart_id)}"
+                    ),
+                    color="YELLOW",
+                    thumbnail=chart.jacket_url,
+                    timestamp=True,
+                ),
             ],
         )
 

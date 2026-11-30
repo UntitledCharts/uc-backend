@@ -12,12 +12,11 @@ from app.database import accounts as accounts_db
 from app.database import collaborators as collaborators_db
 from app.database import comments as comments_db
 from app.database import leaderboards as leaderboards_db
-from app.database import notifications as notifications_db
 from app.database import permissions as permissions_db
 from app.database.leaderboards import LeaderboardType
 from app.errors import bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
-from app.services import account_tags, staff_log
+from app.services import account_tags, notify, staff_log
 from app.services.chart_access import ChartAccess, load_chart
 
 router = APIRouter(prefix="/v1/charts/{chart_id}", tags=["chart social"])
@@ -160,7 +159,7 @@ async def delete_comment(
         schemas.Comment: The deleted comment, including its text.
     """
     async with context.database.transaction() as connection:
-        await load_chart(connection, principal, chart_id)
+        access = await load_chart(connection, principal, chart_id)
         row = await comments_db.get_comment(connection, chart_id, comment_id)
         if row is None or row.deleted_at is not None:
             raise not_found("error.comment.not_found")
@@ -173,6 +172,14 @@ async def delete_comment(
                 )
         if not await comments_db.soft_delete_comment(connection, comment_id):
             raise not_found("error.comment.not_found")
+        if not own:
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                row.commenter,
+                "comment_deleted",
+                {"chart": access.chart.title, "chart_id": chart_id, "comment": row.content},
+            )
         if not own:
             await staff_log.record(
                 context,
@@ -303,6 +310,14 @@ async def delete_record(
         deleted = await leaderboards_db.delete_record(connection, record_id)
         if deleted is None:
             raise not_found("error.record.not_found")
+        if not own:
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                deleted.submitter,
+                "replay_deleted",
+                {"chart": access.chart.title, "chart_id": chart_id},
+            )
         accounts = await accounts_db.get_accounts(connection, [deleted.submitter])
         if not own:
             await staff_log.record(
@@ -387,7 +402,9 @@ async def list_collaborators(
         _require_collaborator_view(access)
         rows = await collaborators_db.list_collaborators(connection, chart_id)
         invites = (
-            await collaborators_db.list_invites_for_chart(connection, chart_id)
+            await collaborators_db.list_invites_for_chart(
+                connection, chart_id, context.constants.charts.invite_expiry_days
+            )
             if access.has_chart_permission("manage")
             else []
         )
@@ -458,17 +475,30 @@ async def invite_collaborator(
             raise conflict("error.collaboration.account_banned")
         if not (await settings_db.get_settings(connection, body.account_id)).collaboration_invites:
             raise forbidden("error.collaboration.invites_disabled")
-        invite_id, created = await collaborators_db.create_invite(
-            connection, chart_id, body.account_id, permissions, account.sonolus_id
+        invite_id, created, expires_at = await collaborators_db.create_invite(
+            connection,
+            chart_id,
+            body.account_id,
+            permissions,
+            account.sonolus_id,
+            context.constants.charts.invite_expiry_days,
         )
         if created:
-            await notifications_db.create_notification(
+            await notify.send(
                 connection,
+                account.sonolus_id,
                 body.account_id,
-                "Collaboration invite",
-                f"{account.sonolus_username}#{account.sonolus_handle} invited you to collaborate on {access.chart.title}.",
+                "collaboration_invite",
+                {
+                    "chart": access.chart.title,
+                    "chart_id": chart_id,
+                    "inviter": f"{account.sonolus_username}#{account.sonolus_handle}",
+                    "expires_at": expires_at.isoformat(),
+                },
             )
-        invites = await collaborators_db.list_invites_for_chart(connection, chart_id)
+        invites = await collaborators_db.list_invites_for_chart(
+            connection, chart_id, context.constants.charts.invite_expiry_days
+        )
     invite = next(item for item in invites if item.id == invite_id)
     return schemas.CollaboratorInvite(
         id=invite.id,

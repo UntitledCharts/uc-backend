@@ -140,6 +140,8 @@ class DiscordChannelsConfig(_Section):
         comments: Channel for new comments.
         staff_actions: Channel for staff actions.
         reviews: Channel for chart reviews.
+        reports: Channel for new reports.
+        spotlights: Channel for new Spotlight Charts.
     """
 
     staff_pick: str
@@ -149,6 +151,8 @@ class DiscordChannelsConfig(_Section):
     comments: str
     staff_actions: str
     reviews: str
+    reports: str
+    spotlights: str
 
 
 class DiscordConfig(_Section):
@@ -318,6 +322,8 @@ class ChartConstants(_Section):
         min_public_chart_seconds: Earliest last-note time a chart needs to go public.
         long_chart_seconds: Charts with their last note later than this get the long tag.
         short_chart_seconds: Charts with their last note earlier than this get the short tag.
+        invite_expiry_days: Days a collaboration invite works for.
+        spotlight_nominations: Staff nominations that make a chart a Spotlight Chart, or remove it.
     """
 
     page_size: int
@@ -329,6 +335,60 @@ class ChartConstants(_Section):
     min_public_chart_seconds: float = Field(ge=0)
     long_chart_seconds: float = Field(gt=0)
     short_chart_seconds: float = Field(gt=0)
+    invite_expiry_days: int = Field(ge=1)
+    spotlight_nominations: int = Field(ge=1)
+
+
+class ReportConstants(_Section):
+    """Report constants.
+
+    Attributes:
+        page_size: Reports per staff listing page.
+        max_open_per_account: Open reports one account may have at once.
+        chart_reasons: Reasons a chart can be reported for.
+        comment_reasons: Reasons a comment can be reported for.
+        resource_reasons: Reasons a community resource can be reported for.
+    """
+
+    page_size: int = Field(gt=0)
+    max_open_per_account: int = Field(gt=0)
+    chart_reasons: list[str]
+    comment_reasons: list[str]
+    resource_reasons: list[str]
+
+
+class ResourceVersions(_Section):
+    """Item versions Sonolus expects for each resource kind.
+
+    Attributes:
+        engine: Engine version.
+        skin: Skin version.
+        particle: Particle version.
+        effect: Effect version.
+    """
+
+    engine: int = Field(ge=1)
+    skin: int = Field(ge=1)
+    particle: int = Field(ge=1)
+    effect: int = Field(ge=1)
+
+
+class ResourceConstants(_Section):
+    """Engine, skin, particle and effect constants.
+
+    Attributes:
+        page_size: Resources per listing page.
+        uploads_open: Whether accounts may upload, edit and delete community resources.
+        max_file_size: Largest accepted resource file, in bytes.
+        max_decompressed_size: Largest unpacked gzip JSON resource file, in bytes.
+        versions: Item versions Sonolus expects, given to a resource when its files are uploaded.
+    """
+
+    page_size: int = Field(gt=0)
+    uploads_open: bool
+    max_file_size: int = Field(gt=0)
+    max_decompressed_size: int = Field(gt=0)
+    versions: ResourceVersions
 
 
 class AudioConstants(_Section):
@@ -534,6 +594,8 @@ class Constants(_Section):
         notifications: Notification paging.
         leaderboards: Leaderboard paging.
         staff_actions: Staff action paging.
+        reports: Report constants.
+        resources: Engine, skin, particle and effect constants.
         promotions: Promotion constants.
         og_images: Link preview image caching constants.
     """
@@ -553,6 +615,8 @@ class Constants(_Section):
     notifications: PageConstants
     leaderboards: LeaderboardConstants
     staff_actions: PageConstants
+    reports: ReportConstants
+    resources: ResourceConstants
     promotions: PromotionConstants
     og_images: OgImageConstants
 

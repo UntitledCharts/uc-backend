@@ -226,6 +226,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-.OLD/
 config.yml
 .vscode/
+
+# database dumps from scripts/db_dump.py
+scripts/dumps/

@@ -6,13 +6,15 @@ from pydantic import Field
 
 from app.auth.catalog import (
     ALL_STAFF_PERMISSIONS,
+    PERMISSION_INCLUDES,
     ROLE_PERMISSIONS,
     StaffPermission,
     effective_permissions,
-    including_role,
+    included_by,
     permission_description_key,
 )
 from app.badges import BADGES
+from app.notifications import Severity
 from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
 from app.database import accounts as accounts_db
@@ -29,7 +31,7 @@ from app.database.charts import ChartFilters
 from app.database.core import Connection
 from app.errors import bad_request, not_found
 from app.models import present, schemas
-from app.services import account_collaborations, account_tags, purge, staff_log
+from app.services import account_collaborations, account_tags, notify, purge, staff_log
 from app.services.chart_access import check_chart_id, listable
 
 router = APIRouter(prefix="/v1", tags=["accounts"])
@@ -64,12 +66,14 @@ class SendNotification(schemas.Schema):
         chart_id: Send to this chart's owner.
         title: Title.
         content: Body text.
+        severity: How urgent it is, moderate unless staff pick another.
     """
 
     account_id: str | None = None
     chart_id: str | None = None
     title: str = Field(min_length=1)
     content: str | None = None
+    severity: Severity = "moderate"
 
 
 async def _target_account(connection: Connection, sonolus_id: str) -> AccountRow:
@@ -294,6 +298,14 @@ async def ban_account(
             str(previous),
             "True",
         )
+        if not previous:
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                account_id,
+                "account_banned",
+                {"deletion": body.delete},
+            )
     return Response(status_code=204)
 
 
@@ -395,14 +407,12 @@ async def list_permissions(
             permission=grant.permission,
             granted_by=grant.granted_by,
             granted_at=grant.granted_at,
-            included_by=including_role(grant.permission, granted),
+            included_by=included_by(grant.permission, granted),
         )
         for grant in grants
     ]
     items += [
-        schemas.PermissionGrant(
-            permission=permission, included_by=including_role(permission, granted)
-        )
+        schemas.PermissionGrant(permission=permission, included_by=included_by(permission, granted))
         for permission in effective_permissions(granted) - granted
     ]
     return sorted(items, key=lambda item: item.permission)
@@ -473,9 +483,9 @@ async def revoke_permission(
         granted = {
             grant.permission for grant in await permissions_db.list_grants(connection, account_id)
         }
-        role = including_role(permission, granted)
-        if role is not None:
-            raise bad_request("error.staff.permission_included", role=role)
+        including = included_by(permission, granted)
+        if including is not None:
+            raise bad_request("error.staff.permission_included", included_by=including)
         if await permissions_db.revoke_permission(connection, account_id, permission):
             await staff_log.record(
                 context,
@@ -514,7 +524,8 @@ async def list_permission_catalog() -> list[schemas.PermissionInfo]:
         schemas.PermissionInfo(
             permission=permission,
             description_key=permission_description_key(permission),
-            includes=sorted(ROLE_PERMISSIONS.get(permission, frozenset())),
+            role=permission in ROLE_PERMISSIONS,
+            includes=sorted(PERMISSION_INCLUDES.get(permission, frozenset())),
         )
         for permission in roles + singles
     ]
@@ -669,11 +680,11 @@ async def send_notification(
         if recipient is None:
             raise bad_request("error.notification.no_recipient")
         row = await notifications_db.create_notification(
-            connection, recipient, body.title, body.content
+            connection, recipient, body.severity, title=body.title, content=body.content
         )
     if row is None:
         raise not_found("error.account.not_found")
-    return present.notification(row, include_content=True)
+    return present.notification(row)
 
 
 @router.get("/staff-actions", response_model=schemas.Page[schemas.StaffAction])

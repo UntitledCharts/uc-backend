@@ -21,8 +21,10 @@ New migration: add `migrations/NNNN_<slug>.sql`, update `schema.sql`, run `apply
 
 | Script | Does | Flags |
 | --- | --- | --- |
-| `clean_orphans` | Delete bucket files no row uses (skips `og/` and `assets/`) | `--apply`, `--yes`, `--min-age-minutes N`, `--skip-unowned`, `--include-unrecognized`, `--ignore-staleness`, `--concurrency N` |
+| `clean_orphans` | Delete bucket files no row uses, resource files included (skips `og/` and `assets/`) | `--apply`, `--yes`, `--min-age-minutes N`, `--skip-unowned`, `--include-unrecognized`, `--ignore-staleness`, `--concurrency N` |
 | `upload_assets` | Mirror `assets/` to the bucket: upload every file, delete files no longer there | `--apply` |
+| `upload_resources` *constants* | Upload `resources/` as the official engines, skins, particles and effects (`resources/official/` in the bucket); replaces the files and metadata of ones already uploaded | `--apply` |
+| `promote_resource` | Make an account's skin, particle or effect official, moving its files and writing it into `resources/` | `KIND NAME`, `--author TEXT`, `--apply` |
 | `wipe_s3` | Delete every file in the bucket | |
 
 ## Accounts and staff
