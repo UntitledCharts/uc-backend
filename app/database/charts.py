@@ -1,11 +1,17 @@
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel
+
+from app.database import visibility_changes as visibility_changes_db
+from app.difficulties import Difficulty
+
+from app.tag_query import TagExpression
+from app.tag_query import to_sql as tag_query_sql
 
 from app.database.core import (
     Connection,
@@ -47,10 +53,14 @@ CHART_COLUMNS = """
     c.title,
     c.artists,
     c.description,
-    COALESCE(c.tags, '{}') AS tags,
+    c.tags,
+    c.custom_tags,
+    c.revision,
+    c.difficulty,
+    c.notice,
     c.rating,
     c.status::text AS status,
-    COALESCE(c.staff_pick, false) AS staff_pick,
+    c.chart_tier,
     c.like_count,
     c.comment_count,
     c.log_like_score,
@@ -68,6 +78,9 @@ CHART_COLUMNS = """
     c.deleted_at,
     c.chart_seconds
 """
+
+CUSTOM_TAGS_TEXT = "lower(array_to_string(c.custom_tags, ' '))"
+OFFICIAL_TAGS_TEXT = "lower(array_to_string(c.tags, ' '))"
 
 SORT_COLUMNS: dict[str, str] = {
     "created_at": "c.created_at",
@@ -93,10 +106,14 @@ class ChartRow(BaseModel):
         title: Title.
         artists: Artists.
         description: Description.
-        tags: Tags.
+        tags: Official tags.
+        custom_tags: The owner's own tags, searched like the description.
+        revision: Current revision number, from 1 at upload.
+        difficulty: Difficulty name, None when not chosen yet.
+        notice: Moderator notice for the owner, until the chart goes public.
         rating: Difficulty rating.
         status: Visibility.
-        staff_pick: Whether staff picked the chart.
+        chart_tier: Staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
         like_count: Likes.
         comment_count: Comments, including deleted ones.
         log_like_score: Time-decayed like score.
@@ -126,9 +143,13 @@ class ChartRow(BaseModel):
     artists: str | None = None
     description: str | None = None
     tags: list[str] = []
+    custom_tags: list[str] = []
+    revision: int = 1
+    difficulty: Difficulty | None = None
+    notice: str | None = None
     rating: Decimal
     status: ChartStatus
-    staff_pick: bool = False
+    chart_tier: int = 0
     like_count: int = 0
     comment_count: int = 0
     log_like_score: float = 0.0
@@ -175,10 +196,12 @@ class ChartFilters:
         owned_by: Only charts of this owner.
         owner_handle: Only charts owned by, or crediting, the account with this handle.
         credited_account: Only charts crediting this account as a collaborator.
-        staff_pick: Only picked (True) or unpicked (False) charts.
+        chart_tiers: Only these staff tiers, empty for none, None for any.
         min_rating: Lowest rating level, inclusive.
         max_rating: Highest rating level, inclusive.
-        tags: Charts must have all of these tags.
+        tag_query: Official tag expression the charts must match.
+        difficulty: Only charts of this difficulty.
+        unreviewed: Only charts whose current revision no reviewer has reviewed yet.
         min_likes: Fewest likes.
         max_likes: Most likes.
         min_comments: Fewest comments.
@@ -186,11 +209,12 @@ class ChartFilters:
         liked_by: Only charts this account liked.
         commented_by: Only charts this account commented on.
         title_includes: Title substring.
-        description_includes: Description substring.
+        description_includes: Substring of the description or the custom tags.
         artists_includes: Artists substring.
         author_includes: Substring of the owner's ``charter#handle`` or a credited collaborator's
             ``username#handle``.
-        meta_includes: Substring of title, description, artists or any credit.
+        meta_includes: Substring of title, description, artists, any credit, any tag or the
+            difficulty.
         sort_by: Sort key.
         sort_order: Sort direction.
     """
@@ -199,10 +223,12 @@ class ChartFilters:
     owned_by: str | None = None
     owner_handle: int | None = None
     credited_account: str | None = None
-    staff_pick: bool | None = None
+    chart_tiers: frozenset[int] | None = None
     min_rating: int | None = None
     max_rating: int | None = None
-    tags: list[str] = field(default_factory=list)
+    tag_query: TagExpression | None = None
+    difficulty: Difficulty | None = None
+    unreviewed: bool = False
     min_likes: int | None = None
     max_likes: int | None = None
     min_comments: int | None = None
@@ -283,7 +309,26 @@ _count_cache = CountCache()
 
 RANDOM_CACHE_SECONDS = 5.0
 
-_random_cache: dict[tuple[int, bool | None], tuple[float, list["ChartRow"]]] = {}
+_random_cache: dict[tuple[int, frozenset[int] | None], tuple[float, list["ChartRow"]]] = {}
+
+
+STAFF_PICK_TIER = 1
+SPOTLIGHT_TIER = 2
+
+
+def tier_condition(query: QueryBuilder, tiers: frozenset[int]) -> str:
+    """Filter by staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
+
+    Args:
+        query: Query to add the parameter to.
+        tiers: Tiers to keep, none keeps nothing.
+
+    Returns:
+        str: The SQL condition.
+    """
+    if not tiers:
+        return "false"
+    return f"c.chart_tier = ANY({query.param(sorted(tiers))}::integer[])"
 
 
 def like_pattern(text: str) -> str:
@@ -420,14 +465,21 @@ async def list_charts(
                   AND 'credit' = ANY (ccr.permissions)
             )"""
         )
-    if filters.staff_pick is not None:
-        query.where(f"COALESCE(c.staff_pick, false) = {query.param(filters.staff_pick)}")
+    if filters.chart_tiers is not None:
+        query.where(tier_condition(query, filters.chart_tiers))
     if filters.min_rating is not None:
         query.where(f"c.rating >= {query.param(filters.min_rating)}")
     if filters.max_rating is not None:
         query.where(f"c.rating < {query.param(filters.max_rating + 1)}")
-    if filters.tags:
-        query.where(f"c.tags @> {query.param(filters.tags)}::text[]")
+    if filters.difficulty is not None:
+        query.where(f"c.difficulty = {query.param(filters.difficulty)}")
+    if filters.tag_query is not None:
+        query.where(tag_query_sql(filters.tag_query, query.param))
+    if filters.unreviewed:
+        query.where(
+            "NOT EXISTS (SELECT 1 FROM chart_reviews cr "
+            "WHERE cr.chart_id = c.id AND cr.revision = c.revision)"
+        )
     if filters.min_likes is not None:
         query.where(f"c.like_count >= {query.param(filters.min_likes)}")
     if filters.max_likes is not None:
@@ -445,14 +497,19 @@ async def list_charts(
             f"EXISTS (SELECT 1 FROM comments cb WHERE cb.chart_id = c.id AND cb.commenter = {query.param(filters.commented_by)})"
         )
     text_filters = (
-        ("lower(c.title)", filters.title_includes),
-        ("lower(c.description)", filters.description_includes),
-        ("lower(c.artists)", filters.artists_includes),
-        ("c.credit_search", filters.author_includes),
+        (("lower(c.title)",), filters.title_includes),
+        (("lower(c.description)", CUSTOM_TAGS_TEXT), filters.description_includes),
+        (("lower(c.artists)",), filters.artists_includes),
+        (("c.credit_search",), filters.author_includes),
     )
-    for column, value in text_filters:
+    for columns, value in text_filters:
         if value:
-            query.where(f"{column} LIKE {query.param(like_pattern(value))} ESCAPE '\\'")
+            placeholder = query.param(like_pattern(value))
+            query.where(
+                "("
+                + " OR ".join(f"{column} LIKE {placeholder} ESCAPE '\\'" for column in columns)
+                + ")"
+            )
     if filters.meta_includes:
         placeholder = query.param(like_pattern(filters.meta_includes))
         query.where(
@@ -464,6 +521,9 @@ async def list_charts(
                     "lower(c.description)",
                     "c.credit_search",
                     "lower(c.artists)",
+                    CUSTOM_TAGS_TEXT,
+                    OFFICIAL_TAGS_TEXT,
+                    "COALESCE(c.difficulty, '')",
                 )
             )
             + ")"
@@ -504,7 +564,11 @@ async def list_charts(
         {where_clause}
         """
     personal = (
-        filters.owned_by or filters.liked_by or filters.commented_by or filters.credited_account
+        filters.owned_by
+        or filters.liked_by
+        or filters.commented_by
+        or filters.credited_account
+        or filters.unreviewed
     )
     cache_key = None if personal else CountCache.key(count_sql, count_params)
     cached = _count_cache.get(cache_key) if cache_key else None
@@ -517,7 +581,7 @@ async def list_charts(
 
 
 async def random_charts(
-    connection: Connection, count: int, viewer_id: str | None, staff_pick: bool | None
+    connection: Connection, count: int, viewer_id: str | None, chart_tiers: frozenset[int] | None
 ) -> list[ChartRow]:
     """Pick random public charts, reusing the same pick per worker for a few seconds.
 
@@ -525,12 +589,12 @@ async def random_charts(
         connection: Database connection.
         count: Charts to return.
         viewer_id: Viewer whose likes are reported.
-        staff_pick: Only picked (True) or unpicked (False) charts.
+        chart_tiers: Only these staff tiers, empty for none, None for any.
 
     Returns:
         list[ChartRow]: The charts.
     """
-    key = (count, staff_pick)
+    key = (count, chart_tiers)
     cached = _random_cache.get(key)
     if cached is not None and cached[0] >= time.monotonic():
         rows = cached[1]
@@ -539,8 +603,8 @@ async def random_charts(
         query.where("c.status = 'PUBLIC'")
         query.where("c.deleted_at IS NULL")
         query.where("a.deleted_at IS NULL")
-        if staff_pick is not None:
-            query.where(f"COALESCE(c.staff_pick, false) = {query.param(staff_pick)}")
+        if chart_tiers is not None:
+            query.where(tier_condition(query, chart_tiers))
         limit = query.param(count)
         rows = await fetch_all(
             connection,
@@ -714,64 +778,65 @@ async def list_charts_to_purge(connection: Connection, grace_days: int, limit: i
     return [record["id"] for record in records]
 
 
-async def set_staff_pick(connection: Connection, chart_id: str, value: bool) -> bool | None:
-    """Set a chart's staff pick flag.
+async def lock_chart_tier(connection: Connection, chart_id: str) -> int | None:
+    """Lock a chart's row until the transaction ends, reading its staff tier.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        int | None: The tier, or None when the chart doesn't exist.
+    """
+    value = await fetch_value(
+        connection, "SELECT chart_tier FROM charts WHERE id = $1 FOR UPDATE", chart_id
+    )
+    return None if value is None else int(value)
+
+
+async def lock_spotlight_state(connection: Connection, chart_id: str) -> tuple[int, bool] | None:
+    """Lock a chart's row until the transaction ends, reading its tier and whether it's public.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        tuple[int, bool] | None: The tier and whether it's public and not deleted, None when the
+            chart doesn't exist.
+    """
+    record = await connection.fetchrow(
+        """
+        SELECT chart_tier, status = 'PUBLIC' AND deleted_at IS NULL AS public
+        FROM charts WHERE id = $1 FOR UPDATE
+        """,
+        chart_id,
+    )
+    return None if record is None else (int(record["chart_tier"]), bool(record["public"]))
+
+
+async def set_chart_tier(connection: Connection, chart_id: str, tier: int) -> int | None:
+    """Set a chart's staff tier.
 
     Args:
         connection: Database connection.
         chart_id: Chart id.
-        value: New flag.
+        tier: New tier.
 
     Returns:
-        bool | None: The previous flag, or None when the chart doesn't exist.
+        int | None: The previous tier, or None when the chart doesn't exist.
     """
     return await fetch_value(
         connection,
         """
-        UPDATE charts c SET staff_pick = $2, updated_at = CURRENT_TIMESTAMP
-        FROM (SELECT id, COALESCE(staff_pick, false) AS staff_pick FROM charts WHERE id = $1 FOR UPDATE) previous
+        UPDATE charts c SET chart_tier = $2, updated_at = CURRENT_TIMESTAMP
+        FROM (SELECT id, chart_tier FROM charts WHERE id = $1 FOR UPDATE) previous
         WHERE c.id = previous.id
-        RETURNING previous.staff_pick
+        RETURNING previous.chart_tier
         """,
         chart_id,
-        value,
+        tier,
     )
-
-
-async def set_rating(connection: Connection, chart_id: str, rating: Decimal) -> Decimal | None:
-    """Set a chart's rating.
-
-    Args:
-        connection: Database connection.
-        chart_id: Chart id.
-        rating: New rating.
-
-    Returns:
-        Decimal | None: The previous rating, or None when the chart doesn't exist.
-    """
-    previous = await fetch_one(
-        connection,
-        _Rating,
-        """
-        UPDATE charts c SET rating = $2, updated_at = CURRENT_TIMESTAMP
-        FROM (SELECT id, rating FROM charts WHERE id = $1 FOR UPDATE) previous
-        WHERE c.id = previous.id
-        RETURNING previous.rating AS rating
-        """,
-        chart_id,
-        rating,
-    )
-    return None if previous is None else previous.rating
-
-
-class _Rating(BaseModel):
-    """A rating value.
-
-    Attributes:
-        rating: The rating.
-    """
-
-    rating: Decimal
 
 
 class GameplayFiles(BaseModel):
@@ -826,6 +891,30 @@ class StatusChange(BaseModel):
     previous_scheduled_publish: datetime | None
 
 
+async def set_notice(connection: Connection, chart_id: str, notice: str | None) -> str | None:
+    """Replace a chart's moderator notice.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+        notice: New notice, None to clear it.
+
+    Returns:
+        str | None: The previous notice.
+    """
+    return await fetch_value(
+        connection,
+        """
+        UPDATE charts c SET notice = $2
+        FROM (SELECT id, notice FROM charts WHERE id = $1 FOR UPDATE) previous
+        WHERE c.id = previous.id
+        RETURNING previous.notice
+        """,
+        chart_id,
+        notice,
+    )
+
+
 async def set_status(
     connection: Connection, chart_id: str, status: ChartStatus
 ) -> StatusChange | None:
@@ -850,7 +939,8 @@ async def set_status(
         SET status = $2::chart_status,
             updated_at = CURRENT_TIMESTAMP,
             published_at = CASE WHEN $2 = 'PUBLIC' AND c.published_at IS NULL THEN CURRENT_TIMESTAMP ELSE c.published_at END,
-            scheduled_publish = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.scheduled_publish END
+            scheduled_publish = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.scheduled_publish END,
+            notice = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.notice END
         FROM previous
         WHERE c.id = $1
         RETURNING previous.status::text AS previous_status, c.status::text AS status,
@@ -890,15 +980,19 @@ class PublishState(BaseModel):
         status: Visibility.
         scheduled_publish: When the chart goes public, None when it isn't scheduled.
         chart_seconds: Time of the last note in seconds.
+        difficulty: Difficulty name, None when not chosen yet.
+        notice: Moderator notice the owner sees before making it public again.
     """
 
     status: ChartStatus
     scheduled_publish: datetime | None
     chart_seconds: float
+    difficulty: Difficulty | None
+    notice: str | None
 
 
 async def lock_publish_state(connection: Connection, chart_id: str) -> PublishState | None:
-    """Keep a chart's visibility and chart file from changing until the transaction ends.
+    """Lock a chart's row until the transaction ends, reading what decides whether it may go public.
 
     Args:
         connection: Database connection inside a transaction.
@@ -911,7 +1005,7 @@ async def lock_publish_state(connection: Connection, chart_id: str) -> PublishSt
         connection,
         PublishState,
         """
-        SELECT status::text AS status, scheduled_publish, chart_seconds
+        SELECT status::text AS status, scheduled_publish, chart_seconds, difficulty, notice
         FROM charts WHERE id = $1 FOR UPDATE
         """,
         chart_id,
@@ -949,7 +1043,7 @@ async def set_scheduled_publish(
 async def publish_due_charts(
     connection: Connection, limit: int, min_seconds: float
 ) -> list[tuple[str, bool]]:
-    """Publish charts whose scheduled time has passed, skipping ones known to be too short.
+    """Publish charts whose scheduled time has passed, skipping ones too short or without a difficulty.
 
     Args:
         connection: Database connection inside a transaction.
@@ -962,12 +1056,13 @@ async def publish_due_charts(
     records = await connection.fetch(
         """
         WITH due AS (
-            SELECT id, published_at FROM charts
+            SELECT id, published_at, status, scheduled_publish FROM charts
             WHERE scheduled_publish IS NOT NULL
               AND scheduled_publish <= CURRENT_TIMESTAMP
               AND status <> 'PUBLIC'
               AND deleted_at IS NULL
               AND chart_seconds >= $2
+              AND difficulty IS NOT NULL
             ORDER BY scheduled_publish
             LIMIT $1
             FOR UPDATE SKIP LOCKED
@@ -975,16 +1070,25 @@ async def publish_due_charts(
         UPDATE charts c
         SET status = 'PUBLIC',
             scheduled_publish = NULL,
+            notice = NULL,
             updated_at = CURRENT_TIMESTAMP,
             published_at = COALESCE(c.published_at, CURRENT_TIMESTAMP)
         FROM due
         WHERE c.id = due.id
-        RETURNING c.id, (due.published_at IS NULL) AS first_publish
+        RETURNING c.id, (due.published_at IS NULL) AS first_publish,
+            due.status::text AS previous_status, due.scheduled_publish
         """,
         limit,
         min_seconds,
     )
     published = [(record["id"], bool(record["first_publish"])) for record in records]
+    await visibility_changes_db.record_scheduled_publishes(
+        connection,
+        [
+            (record["id"], record["previous_status"], record["scheduled_publish"])
+            for record in records
+        ],
+    )
     if published:
         await connection.execute(
             "UPDATE leaderboards SET public_chart = true WHERE chart_id = ANY($1::text[])",

@@ -16,6 +16,7 @@ from app.database import oauth as oauth_db
 from app.database import permissions as permissions_db
 from app.errors import bad_request, conflict, not_found
 from app.models import present, schemas
+from app.notifications import OPTIONAL_TEMPLATES, NotificationKind, Severity
 from app.services import account_tags, chart_files, providers
 from app.services.uploads import read_limited
 from app.settings import ProviderConfig
@@ -23,6 +24,24 @@ from app.settings import ProviderConfig
 router = APIRouter(prefix="/v1/me", tags=["me"])
 
 WEBSITE_ONLY = ("website",)
+
+
+def _settings(settings: settings_db.AccountSettingsRow) -> schemas.AccountSettings:
+    """Present settings with every template people may turn off, sent unless turned off.
+
+    Args:
+        settings: Stored settings.
+
+    Returns:
+        schemas.AccountSettings: The settings.
+    """
+    return schemas.AccountSettings(
+        collaboration_invites=settings.collaboration_invites,
+        notifications={
+            template: settings.notifications.get(template, True)
+            for template in sorted(OPTIONAL_TEMPLATES)
+        },
+    )
 
 
 class UpdateMe(schemas.Schema):
@@ -40,9 +59,22 @@ class SettingsChange(schemas.Schema):
 
     Attributes:
         collaboration_invites: Whether others may invite the account to collaborate on charts.
+        notifications: Notification template to whether it's sent; only templates people may
+            turn off are accepted, and the whole map is replaced.
     """
 
     collaboration_invites: bool | None = None
+    notifications: dict[str, bool] | None = None
+
+
+class ShownNotifications(schemas.Schema):
+    """The notifications a list just showed.
+
+    Attributes:
+        ids: Their ids.
+    """
+
+    ids: list[Annotated[int, Field(ge=1, le=2147483647)]] = Field(min_length=1, max_length=100)
 
 
 class ReadState(schemas.Schema):
@@ -87,7 +119,7 @@ async def get_me(
     """
     account = principal.require_account()
     async with context.database.connection() as connection:
-        unread = await notifications_db.unread_count(connection, account.sonolus_id)
+        unread, critical = await notifications_db.unread_counts(connection, account.sonolus_id)
         permissions = await permissions_db.get_permissions(connection, account.sonolus_id)
         badges = await account_tags.load_badges(
             connection, account.sonolus_id, permissions, context.storage
@@ -95,6 +127,7 @@ async def get_me(
     return schemas.Me(
         account=present.public_account(account, permissions, badges, context.storage),
         unread_notifications=unread,
+        unread_critical_notifications=critical,
         upload_cooldown_until=account.chart_upload_cooldown,
     )
 
@@ -142,7 +175,7 @@ async def get_settings(
     account = principal.require_account()
     async with context.database.connection() as connection:
         settings = await settings_db.get_settings(connection, account.sonolus_id)
-    return schemas.AccountSettings(**settings.model_dump())
+    return _settings(settings)
 
 
 @router.patch("/settings", response_model=schemas.AccountSettings)
@@ -162,6 +195,8 @@ async def update_settings(
         schemas.AccountSettings: The settings after the change.
     """
     account = principal.require_account()
+    if body.notifications is not None and not set(body.notifications) <= OPTIONAL_TEMPLATES:
+        raise bad_request("error.settings.unknown_notification")
     changes = {
         field: getattr(body, field)
         for field in body.model_fields_set
@@ -172,7 +207,7 @@ async def update_settings(
             settings = await settings_db.update_settings(connection, account.sonolus_id, changes)
         else:
             settings = await settings_db.get_settings(connection, account.sonolus_id)
-    return schemas.AccountSettings(**settings.model_dump())
+    return _settings(settings)
 
 
 async def _replace_image(
@@ -326,6 +361,8 @@ async def list_notifications(
     only_unread: bool = False,
     offset: Annotated[int | None, Query(ge=0, le=100000000)] = None,
     limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    kind: NotificationKind | None = None,
+    severity: Severity | None = None,
 ) -> schemas.NotificationPage:
     """List the caller's notifications, newest first.
 
@@ -336,6 +373,8 @@ async def list_notifications(
         only_unread: Only unread notifications.
         offset: Notifications to skip; replaces page.
         limit: Notifications returned, and the page size of page and page_count.
+        kind: Only this kind: charts, comments (and replays), account, or staff for custom ones.
+        severity: Only this severity.
 
     Returns:
         schemas.NotificationPage: The page.
@@ -348,16 +387,39 @@ async def list_notifications(
         connection.transaction(isolation="repeatable_read", readonly=True),
     ):
         rows, total = await notifications_db.list_notifications(
-            connection, account.sonolus_id, skip, page_size, only_unread
+            connection, account.sonolus_id, skip, page_size, only_unread, kind, severity
         )
-        unread = await notifications_db.unread_count(connection, account.sonolus_id)
+        unread, critical = await notifications_db.unread_counts(connection, account.sonolus_id)
     return schemas.NotificationPage(
-        items=[present.notification(row, include_content=False) for row in rows],
+        items=[present.notification(row) for row in rows],
         page=skip // page_size,
         page_count=present.page_count(total, page_size),
         total=total,
         unread_count=unread,
+        unread_critical=critical,
     )
+
+
+@router.post("/notifications/read", status_code=204)
+async def mark_notifications_read(
+    body: ShownNotifications,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+) -> Response:
+    """Mark the notifications a list just showed read, and only those.
+
+    Args:
+        body: The shown notifications; ids of other accounts' ones are ignored.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        Response: Empty response.
+    """
+    account = principal.require_account()
+    async with context.database.connection() as connection:
+        await notifications_db.mark_read(connection, account.sonolus_id, body.ids)
+    return Response(status_code=204)
 
 
 @router.get("/notifications/{notification_id}", response_model=schemas.Notification)
@@ -386,7 +448,7 @@ async def read_notification(
         row = await fetch(connection, notification_id, account.sonolus_id)
     if row is None:
         raise not_found("error.notification.not_found")
-    return present.notification(row, include_content=True)
+    return present.notification(row)
 
 
 @router.patch("/notifications/{notification_id}", response_model=schemas.Notification)
@@ -414,7 +476,7 @@ async def set_notification_read(
         )
     if row is None:
         raise not_found("error.notification.not_found")
-    return present.notification(row, include_content=True)
+    return present.notification(row)
 
 
 @router.delete("/notifications/{notification_id}", status_code=204)
@@ -672,7 +734,9 @@ async def list_invites(
     """
     account = principal.require_account()
     async with context.database.connection() as connection:
-        rows = await collaborators_db.list_invites_for_account(connection, account.sonolus_id)
+        rows = await collaborators_db.list_invites_for_account(
+            connection, account.sonolus_id, context.constants.charts.invite_expiry_days
+        )
     return [
         schemas.CollaboratorInvite(
             id=row.id,
@@ -707,7 +771,9 @@ async def accept_invite(
     """
     account = principal.require_account()
     async with context.database.transaction() as connection:
-        invite = await collaborators_db.take_invite(connection, invite_id, account.sonolus_id)
+        invite = await collaborators_db.take_invite(
+            connection, invite_id, account.sonolus_id, context.constants.charts.invite_expiry_days
+        )
         if invite is None:
             raise not_found("error.collaboration.invite_not_found")
         valid = await collaborators_db.invite_still_valid(connection, invite)
@@ -742,6 +808,9 @@ async def decline_invite(
     """
     account = principal.require_account()
     async with context.database.connection() as connection:
-        if await collaborators_db.take_invite(connection, invite_id, account.sonolus_id) is None:
+        invite = await collaborators_db.take_invite(
+            connection, invite_id, account.sonolus_id, context.constants.charts.invite_expiry_days
+        )
+        if invite is None:
             raise not_found("error.collaboration.invite_not_found")
     return Response(status_code=204)

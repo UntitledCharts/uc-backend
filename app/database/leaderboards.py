@@ -393,3 +393,55 @@ async def random_public_records(connection: Connection, count: int) -> list[Reco
         """,
         count,
     )
+
+
+async def list_account_records(
+    connection: Connection,
+    account_id: str,
+    page: int,
+    page_size: int,
+    viewer_id: str | None,
+    see_hidden: bool,
+) -> tuple[list[RecordRow], int]:
+    """List an account's records on every chart the viewer may see, newest first.
+
+    Visibility follows chart_access.listable, before the count and the page are taken.
+
+    Args:
+        connection: Database connection.
+        account_id: Submitter's Sonolus id.
+        page: Zero-based page.
+        page_size: Records per page.
+        viewer_id: The viewer, whose own charts always count.
+        see_hidden: Whether the viewer sees private and deleted charts too.
+
+    Returns:
+        tuple[list[RecordRow], int]: The page and the total number of records.
+    """
+    visible = """
+        FROM leaderboards l
+        JOIN charts c ON c.id = l.chart_id
+        JOIN accounts a ON a.sonolus_id = c.author
+        WHERE l.submitter = $1 AND (
+            $2 OR c.author = $3
+            OR (c.status <> 'PRIVATE' AND c.deleted_at IS NULL AND a.deleted_at IS NULL)
+        )
+    """
+    total = await connection.fetchval(
+        f"SELECT COUNT(*) {visible}", account_id, see_hidden, viewer_id
+    )
+    rows = await fetch_all(
+        connection,
+        RecordRow,
+        f"""
+        SELECT {RECORD_COLUMNS} {visible}
+        ORDER BY l.created_at DESC, l.id DESC
+        LIMIT $4 OFFSET $5
+        """,
+        account_id,
+        see_hidden,
+        viewer_id,
+        page_size,
+        page * page_size,
+    )
+    return rows, int(total or 0)

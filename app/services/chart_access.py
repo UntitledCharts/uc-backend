@@ -73,9 +73,11 @@ class ChartAccess:
                 "chart.visibility",
                 "chart.delete",
                 "chart.restore",
+                "chart.hard_delete",
                 "chart.view_hidden",
-                "chart.rerate",
-                "chart.staff_pick",
+                "chart.tier",
+                "chart.review",
+                "chart.metadata",
                 "comment.delete",
                 "leaderboard.delete",
                 "notification.send",
@@ -126,6 +128,23 @@ async def load_chart(
         elif not access.can_view_hidden:
             raise not_found("error.chart.not_found")
     return access
+
+
+def listable(principal: Principal, chart: charts_db.ChartRow) -> bool:
+    """Check whether a chart found through a list, not loaded by id, may be shown to the caller.
+
+    Follows load_chart for staff and owners, without looking up collaborators.
+
+    Args:
+        principal: The caller.
+        chart: The chart.
+
+    Returns:
+        bool: Whether to show it.
+    """
+    if principal.has_permission("chart.view_hidden") or chart.author == principal.sonolus_id:
+        return True
+    return not chart.hidden and chart.status != "PRIVATE"
 
 
 async def require_outranks_owner(connection: Connection, access: ChartAccess) -> None:

@@ -8,7 +8,11 @@ from app.database.charts import ChartRow
 from app.database.comments import CommentRow
 from app.database.leaderboards import RecordRow
 from app.database.notifications import NotificationRow
+from app.database.resources import ResourceRow
+from app.database.reviews import ReviewRow, RevisionRow
+from app.database.visibility_changes import VisibilityChangeRow
 from app.models import schemas
+from app.services import resource_files
 from app.services.discord_bot import ChartSummary
 from app.services.storage import Storage
 
@@ -64,6 +68,7 @@ def account_badges(
             badge=badge,
             level=level,
             image=badge_image(storage, badge, level),
+            name_key=BADGES[badge].name_key,
             description_key=BADGES[badge].description_key,
         )
         for badge, level in sorted(levels.items(), key=lambda item: display_order(item[0]))
@@ -205,13 +210,16 @@ def chart_files(chart: ChartRow, storage: Storage) -> schemas.ChartFiles:
     )
 
 
-def chart(row: ChartRow, storage: Storage, show_deleted: bool = False) -> schemas.Chart:
+def chart(
+    row: ChartRow, storage: Storage, show_deleted: bool = False, show_notice: bool = False
+) -> schemas.Chart:
     """Build a chart.
 
     Args:
         row: Chart row.
         storage: Storage client.
         show_deleted: Whether to include the soft-deletion time.
+        show_notice: Whether to include the moderator notice.
 
     Returns:
         schemas.Chart: The chart.
@@ -222,9 +230,13 @@ def chart(row: ChartRow, storage: Storage, show_deleted: bool = False) -> schema
         artists=row.artists,
         description=row.description,
         tags=row.tags,
+        custom_tags=row.custom_tags,
+        revision=row.revision,
+        difficulty=row.difficulty,
+        notice=row.notice if show_notice else None,
         rating=row.rating,
         status=row.status,
-        staff_pick=row.staff_pick,
+        chart_tier=row.chart_tier,
         owner=schemas.AccountSummary(
             id=row.author, handle=row.author_handle, username=row.author_username
         ),
@@ -350,22 +362,66 @@ def comment(
     )
 
 
-def notification(row: NotificationRow, include_content: bool) -> schemas.Notification:
+def notification(row: NotificationRow) -> schemas.Notification:
     """Build a notification.
 
     Args:
         row: Notification row.
-        include_content: Whether to include the body text.
 
     Returns:
         schemas.Notification: The notification.
     """
     return schemas.Notification(
         id=row.id,
+        template=row.template,
+        params=row.params,
+        severity=row.severity,
         title=row.title,
-        content=row.content if include_content else None,
+        content=row.content,
         is_read=row.is_read,
         created_at=row.created_at,
+    )
+
+
+def resource(row: ResourceRow, storage: Storage, current_version: int) -> schemas.Resource:
+    """Build a resource with download locations for its files.
+
+    Args:
+        row: Resource row.
+        storage: Object storage.
+        current_version: Sonolus version its kind is on now.
+
+    Returns:
+        schemas.Resource: The resource.
+    """
+    prefix = resource_files.row_prefix(row)
+
+    def located(digest: str) -> schemas.ResourceFile:
+        return schemas.ResourceFile(hash=digest, url=storage.public_url(prefix + digest))
+
+    owner = (
+        schemas.AccountSummary(
+            id=row.owner_id, handle=row.owner_handle, username=row.owner_username
+        )
+        if row.owner_id and row.owner_handle is not None and row.owner_username is not None
+        else None
+    )
+    return schemas.Resource(
+        kind=row.kind,
+        name=row.name,
+        official=row.official,
+        outdated=row.version != current_version,
+        version=row.version,
+        title=row.title,
+        subtitle=row.subtitle,
+        description=row.description,
+        author=(row.author or "") if row.official else f"{row.owner_username}#{row.owner_handle}",
+        owner=owner,
+        thumbnail=located(row.files["thumbnail"]),
+        files={name: located(digest) for name, digest in row.files.items() if name != "thumbnail"},
+        settings=row.settings,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
     )
 
 
@@ -380,6 +436,83 @@ def page_count(total: int, page_size: int) -> int:
         int: Page count.
     """
     return (total + page_size - 1) // page_size if page_size > 0 else 0
+
+
+def chart_review(row: ReviewRow) -> schemas.ChartReview:
+    """Build a chart review.
+
+    Args:
+        row: Review row.
+
+    Returns:
+        schemas.ChartReview: The review.
+    """
+    return schemas.ChartReview(
+        reviewer=schemas.AccountSummary(
+            id=row.reviewer_id, handle=row.reviewer_handle, username=row.reviewer_username
+        ),
+        note=row.note,
+        created_at=row.created_at,
+    )
+
+
+def visibility_change(row: VisibilityChangeRow) -> schemas.ChartVisibilityChange:
+    """Build a visibility change.
+
+    Args:
+        row: Visibility change row.
+
+    Returns:
+        schemas.ChartVisibilityChange: The change.
+    """
+    actor = None
+    if row.actor_id and row.actor_handle is not None and row.actor_username is not None:
+        actor = schemas.AccountSummary(
+            id=row.actor_id, handle=row.actor_handle, username=row.actor_username
+        )
+    return schemas.ChartVisibilityChange(
+        kind=row.kind,
+        previous_status=row.previous_status,
+        status=row.status,
+        previous_publish_at=row.previous_publish_at,
+        publish_at=row.publish_at,
+        actor=actor,
+        via_admin_key=row.via_admin_key,
+        by_staff=row.by_staff,
+        notice=row.notice,
+        created_at=row.created_at,
+    )
+
+
+def chart_revisions(
+    revisions: list[RevisionRow], reviews: list[ReviewRow], changes: list[VisibilityChangeRow]
+) -> list[schemas.ChartRevision]:
+    """Build a chart's revisions with their reviews and visibility changes.
+
+    Args:
+        revisions: Revision rows, newest first.
+        reviews: Review rows of the chart.
+        changes: Visibility change rows of the chart, oldest first.
+
+    Returns:
+        list[schemas.ChartRevision]: The revisions, newest first.
+    """
+    by_revision: dict[int, list[schemas.ChartReview]] = {}
+    for review in reviews:
+        by_revision.setdefault(review.revision, []).append(chart_review(review))
+    changes_by_revision: dict[int, list[schemas.ChartVisibilityChange]] = {}
+    for change in changes:
+        changes_by_revision.setdefault(change.revision, []).append(visibility_change(change))
+    return [
+        schemas.ChartRevision(
+            revision=revision.revision,
+            changes=revision.changes,
+            created_at=revision.created_at,
+            reviews=by_revision.get(revision.revision, []),
+            visibility_changes=changes_by_revision.get(revision.revision, []),
+        )
+        for revision in revisions
+    ]
 
 
 def discord_chart(row: ChartRow, storage: Storage) -> ChartSummary:

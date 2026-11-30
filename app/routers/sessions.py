@@ -89,6 +89,23 @@ def provider_config(context: AppContext, provider: providers.Provider) -> Provid
     return config
 
 
+@router.get("/providers", response_model=list[providers.Provider])
+async def enabled_providers(
+    context: Annotated[AppContext, Depends(get_context)],
+) -> list[providers.Provider]:
+    """List the providers people can sign in with and link, for the website's buttons.
+
+    Args:
+        context: App context.
+
+    Returns:
+        list[providers.Provider]: Enabled provider names.
+    """
+    connections = context.config.connections
+    names: tuple[providers.Provider, ...] = ("discord", "google")
+    return [name for name in names if getattr(connections, name).enabled]
+
+
 @router.post("/game", status_code=201, response_model=schemas.NewSession)
 async def create_game_session(
     request: Request,

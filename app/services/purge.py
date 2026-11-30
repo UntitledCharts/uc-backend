@@ -1,6 +1,7 @@
 from app.context import AppContext
 from app.database import accounts as accounts_db
 from app.database import charts as charts_db
+from app.services import resource_files
 
 
 async def purge_chart(context: AppContext, chart_id: str, grace_days: int | None = None) -> bool:
@@ -54,6 +55,7 @@ async def purge_account(
     if not purged and grace_days is not None:
         return False
     await context.storage.discard_prefix(f"{sonolus_id}/")
+    await context.storage.discard_prefix(resource_files.owner_prefix(sonolus_id))
     for prefix in replay_prefixes:
         await context.storage.discard_prefix(prefix)
     return purged

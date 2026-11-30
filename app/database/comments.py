@@ -140,3 +140,36 @@ async def list_comments(
         page * page_size,
     )
     return rows, int(total or 0)
+
+
+async def list_account_comments(
+    connection: Connection, account_id: str, page: int, page_size: int
+) -> tuple[list[CommentRow], int]:
+    """List an account's comments on every chart, newest first, including deleted ones.
+
+    Args:
+        connection: Database connection.
+        account_id: Commenter's Sonolus id.
+        page: Zero-based page.
+        page_size: Comments per page.
+
+    Returns:
+        tuple[list[CommentRow], int]: The page and the total number of comments.
+    """
+    total = await connection.fetchval(
+        "SELECT COUNT(*) FROM comments WHERE commenter = $1", account_id
+    )
+    rows = await fetch_all(
+        connection,
+        CommentRow,
+        f"""
+        SELECT {COMMENT_COLUMNS} FROM comments cm LEFT JOIN accounts a ON a.sonolus_id = cm.commenter
+        WHERE cm.commenter = $1
+        ORDER BY cm.created_at DESC, cm.id DESC
+        LIMIT $2 OFFSET $3
+        """,
+        account_id,
+        page_size,
+        page * page_size,
+    )
+    return rows, int(total or 0)

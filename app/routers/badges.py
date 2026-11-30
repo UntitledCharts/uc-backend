@@ -25,8 +25,9 @@ async def list_badges(
         schemas.BadgeInfo(
             badge=name,
             max_level=definition.max_level,
+            name_key=definition.name_key,
             description_key=definition.description_key,
-            automatic=definition.automatic,
+            kind=definition.kind,
             levels=[
                 schemas.BadgeLevel(
                     level=level, image=present.badge_image(context.storage, name, level)

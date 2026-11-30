@@ -2,6 +2,7 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from app.auth.catalog import effective_permissions
 from app.database.core import Connection, fetch_all, fetch_value
 
 
@@ -20,25 +21,25 @@ class PermissionGrantRow(BaseModel):
 
 
 async def get_permissions(connection: Connection, sonolus_id: str) -> frozenset[str]:
-    """Fetch an account's staff permissions.
+    """Fetch an account's staff permissions, with roles expanded.
 
     Args:
         connection: Database connection.
         sonolus_id: Account id.
 
     Returns:
-        frozenset[str]: Permission names.
+        frozenset[str]: Permission names, including the ones its roles include.
     """
     records = await connection.fetch(
         "SELECT permission FROM account_permissions WHERE sonolus_id = $1", sonolus_id
     )
-    return frozenset(record["permission"] for record in records)
+    return effective_permissions(record["permission"] for record in records)
 
 
 async def get_permissions_for(
     connection: Connection, sonolus_ids: list[str]
 ) -> dict[str, frozenset[str]]:
-    """Fetch the staff permissions of several accounts.
+    """Fetch the staff permissions of several accounts, with roles expanded.
 
     Args:
         connection: Database connection.
@@ -56,7 +57,7 @@ async def get_permissions_for(
     grouped: dict[str, set[str]] = {}
     for record in records:
         grouped.setdefault(record["sonolus_id"], set()).add(record["permission"])
-    return {key: frozenset(value) for key, value in grouped.items()}
+    return {key: effective_permissions(value) for key, value in grouped.items()}
 
 
 async def list_grants(connection: Connection, sonolus_id: str) -> list[PermissionGrantRow]:
@@ -127,3 +128,21 @@ async def revoke_permission(connection: Connection, sonolus_id: str, permission:
         permission,
     )
     return bool(deleted)
+
+
+async def list_elevated(connection: Connection) -> dict[str, list[str]]:
+    """List every account holding a staff permission, with what it was granted.
+
+    Args:
+        connection: Database connection.
+
+    Returns:
+        dict[str, list[str]]: Granted permission names, sorted, keyed by account id.
+    """
+    records = await connection.fetch(
+        "SELECT sonolus_id, permission FROM account_permissions ORDER BY sonolus_id, permission"
+    )
+    grouped: dict[str, list[str]] = {}
+    for record in records:
+        grouped.setdefault(record["sonolus_id"], []).append(record["permission"])
+    return grouped

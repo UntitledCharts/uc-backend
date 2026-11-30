@@ -1,5 +1,6 @@
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 import asyncpg
@@ -11,7 +12,48 @@ from app.settings import DatabaseConfig
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 Connection = asyncpg.Connection | PoolConnectionProxy
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+
+# what the innermost transaction runs once it commits, None outside one
+_after_commit: ContextVar[list[Callable[[], None]] | None] = ContextVar(
+    "after_commit", default=None
+)
+
+
+def after_commit(callback: Callable[[], None]) -> None:
+    """Run a callback once the surrounding transaction commits, right away outside one.
+
+    A rolled back transaction drops it.
+
+    Args:
+        callback: What to run.
+    """
+    pending = _after_commit.get()
+    if pending is None:
+        callback()
+    else:
+        pending.append(callback)
+
+
+@asynccontextmanager
+async def transaction(connection: Connection) -> AsyncGenerator[Connection, None]:
+    """Run a transaction on a connection, then what it deferred with after_commit.
+
+    Args:
+        connection: Database connection.
+
+    Returns:
+        AsyncGenerator[Connection, None]: Context yielding the connection inside the transaction.
+    """
+    pending: list[Callable[[], None]] = []
+    token = _after_commit.set(pending)
+    try:
+        async with connection.transaction():
+            yield connection
+    finally:
+        _after_commit.reset(token)
+    for callback in pending:
+        callback()
 
 
 class Database:
@@ -67,9 +109,8 @@ class Database:
         Returns:
             AsyncGenerator[Connection, None]: Context yielding the connection inside the transaction.
         """
-        async with self.connection() as connection:
-            async with connection.transaction():
-                yield connection
+        async with self.connection() as connection, transaction(connection):
+            yield connection
 
 
 async def check_schema_version(database: "Database") -> None:

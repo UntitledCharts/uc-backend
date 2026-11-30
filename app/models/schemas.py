@@ -1,9 +1,11 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
+
+from app.difficulties import Difficulty
 
 ItemT = TypeVar("ItemT")
 
@@ -108,12 +110,14 @@ class AccountBadge(Schema):
         badge: Badge name.
         level: Badge level.
         image: Image URL of the badge at this level.
+        name_key: Localization key of the badge name.
         description_key: Localization key of the badge description.
     """
 
     badge: str
     level: int
     image: str
+    name_key: str
     description_key: str
 
 
@@ -129,21 +133,110 @@ class BadgeLevel(Schema):
     image: str
 
 
+class OfficialTagInfo(Schema):
+    """A tag charts can be given from the official list.
+
+    Attributes:
+        tag: The tag as stored on charts and used in tag queries.
+        name_key: Localization key of the tag's display name.
+        description_key: Localization key of the tag's description.
+        manual: Whether owners and staff choose it; otherwise only the server sets it.
+        warning: Whether it's shown as a warning, right after the difficulty.
+        exclusive_with: Tags a chart can't have together with this one.
+        sonolus_server_translation: Sonolus's own text for the name, such as ``#GIMMICK``, for the
+            Sonolus server to show as is; None without one.
+    """
+
+    tag: str
+    name_key: str
+    description_key: str
+    manual: bool
+    warning: bool
+    exclusive_with: list[str]
+    sonolus_server_translation: str | None = None
+
+
+class ChartReview(Schema):
+    """A reviewer's review of one chart revision.
+
+    Attributes:
+        reviewer: The reviewing account.
+        note: The reviewer's note, None without one.
+        created_at: When the review was added or last replaced.
+    """
+
+    reviewer: AccountSummary
+    note: str | None = None
+    created_at: datetime
+
+
+class ChartVisibilityChange(Schema):
+    """One change to a chart's visibility or scheduled publish.
+
+    Attributes:
+        kind: ``status`` for a visibility change, ``schedule`` for a scheduled publish set, moved
+            or cancelled, ``scheduled_publish`` when the schedule made the chart public.
+        previous_status: Visibility before a status change.
+        status: Visibility after a status change.
+        previous_publish_at: Scheduled publish time before a schedule change.
+        publish_at: Scheduled publish time after a schedule change, None when cancelled.
+        actor: Account that made it, None for the admin key, the schedule or a deleted account.
+        via_admin_key: Whether the admin key made it.
+        by_staff: Whether staff made it through staff power.
+        notice: Moderator notice written with it, None without one.
+        created_at: When it happened.
+    """
+
+    kind: Literal["status", "schedule", "scheduled_publish"]
+    previous_status: str | None = None
+    status: str | None = None
+    previous_publish_at: datetime | None = None
+    publish_at: datetime | None = None
+    actor: AccountSummary | None = None
+    via_admin_key: bool
+    by_staff: bool
+    notice: str | None = None
+    created_at: datetime
+
+
+class ChartRevision(Schema):
+    """One revision of a chart with its reviews and visibility changes.
+
+    Attributes:
+        revision: Revision number, from 1 at upload.
+        changes: What changed since the previous revision, empty for the upload: any of rating,
+            difficulty, tags, title, artists, chart, audio, preview, jacket and background.
+        created_at: When the revision started.
+        reviews: Reviews of this revision, oldest first.
+        visibility_changes: Visibility and schedule changes made while this revision was current,
+            oldest first.
+    """
+
+    revision: int
+    changes: list[str]
+    created_at: datetime
+    reviews: list[ChartReview]
+    visibility_changes: list[ChartVisibilityChange]
+
+
 class BadgeInfo(Schema):
     """A badge accounts can be given.
 
     Attributes:
         badge: Badge name.
         max_level: Highest level it can be granted at.
+        name_key: Localization key of the badge name.
         description_key: Localization key of the badge description.
-        automatic: Whether staff permissions give it instead of a grant.
+        kind: ``automatic`` when staff permissions give it, ``script`` when only a server
+            script grants it, ``grantable`` when badge.manage holders can grant it.
         levels: Every level with its image.
     """
 
     badge: str
     max_level: int
+    name_key: str
     description_key: str
-    automatic: bool
+    kind: Literal["automatic", "script", "grantable"]
     levels: list[BadgeLevel]
 
 
@@ -217,10 +310,15 @@ class Chart(Schema):
         title: Title.
         artists: Artists.
         description: Description.
-        tags: Tags.
+        tags: Official tags.
+        custom_tags: The owner's own tags, searched like the description.
+        revision: Current revision number, from 1 at upload.
+        difficulty: Difficulty name, None when not chosen yet.
+        notice: Moderator notice to review before going public; only the owner, collaborators who
+            manage visibility, staff who see hidden charts and staff who can write notices get it.
         rating: Difficulty rating.
         status: Visibility.
-        staff_pick: Whether staff picked it.
+        chart_tier: Staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
         owner: Owning account.
         charter: Free-text charter name.
         like_count: Likes.
@@ -240,9 +338,13 @@ class Chart(Schema):
     artists: str | None = None
     description: str | None = None
     tags: list[str]
+    custom_tags: list[str]
+    revision: int
+    difficulty: Difficulty | None = None
+    notice: str | None = None
     rating: Number
     status: Literal["PUBLIC", "UNLISTED", "PRIVATE"]
-    staff_pick: bool
+    chart_tier: int
     owner: AccountSummary
     charter: str
     like_count: int
@@ -443,19 +545,37 @@ class GlobalRecord(Schema):
     chart: Chart
 
 
+class AccountComment(Schema):
+    """One of an account's comments with the chart it's on, for staff.
+
+    Attributes:
+        comment: The comment.
+        chart: The chart, None when it's gone.
+    """
+
+    comment: Comment
+    chart: Chart | None = None
+
+
 class Notification(Schema):
-    """A notification.
+    """A notification: a template clients render with its params, or custom text from staff.
 
     Attributes:
         id: Notification id.
-        title: Title.
-        content: Body text, left out in listings.
+        template: Template key, None for a custom notification.
+        params: Values the template fills in.
+        severity: critical, important, moderate or informational.
+        title: Custom title, None for a template notification.
+        content: Custom body text.
         is_read: Whether it was read.
         created_at: Sending time.
     """
 
     id: int
-    title: str
+    template: str | None = None
+    params: dict[str, Any] = {}
+    severity: Literal["critical", "important", "moderate", "informational"]
+    title: str | None = None
     content: str | None = None
     is_read: bool
     created_at: datetime
@@ -467,10 +587,12 @@ class NotificationPage(Page[Notification]):
     Attributes:
         total: Notifications matching the filter, counted in the same snapshot as the items.
         unread_count: Unread notifications in total.
+        unread_critical: Unread critical notifications.
     """
 
     total: int
     unread_count: int
+    unread_critical: int = 0
 
 
 class Me(Schema):
@@ -479,11 +601,13 @@ class Me(Schema):
     Attributes:
         account: Public profile.
         unread_notifications: Unread notifications.
+        unread_critical_notifications: Unread critical notifications, which clients block on.
         upload_cooldown_until: Time before which the account can't upload.
     """
 
     account: PublicAccount
     unread_notifications: int
+    unread_critical_notifications: int = 0
     upload_cooldown_until: datetime | None = None
 
 
@@ -506,9 +630,11 @@ class AccountSettings(Schema):
 
     Attributes:
         collaboration_invites: Whether others may invite the account to collaborate on charts.
+        notifications: Every notification template people may turn off, to whether it's sent.
     """
 
     collaboration_invites: bool
+    notifications: dict[str, bool] = {}
 
 
 class AccountStats(Schema):
@@ -696,13 +822,44 @@ class PermissionGrant(Schema):
 
     Attributes:
         permission: Permission name.
-        granted_by: Granting account, None for the admin key.
-        granted_at: Grant time.
+        granted_by: Granting account, None for the admin key or when a role includes it.
+        granted_at: Grant time, None when a role includes it.
+        included_by: The granted role that includes it, None when it was granted itself; such a
+            permission can only go away with its role.
     """
 
     permission: str
     granted_by: str | None = None
-    granted_at: datetime
+    granted_at: datetime | None = None
+    included_by: str | None = None
+
+
+class PermissionInfo(Schema):
+    """A staff permission accounts can hold.
+
+    Attributes:
+        permission: Permission name.
+        description_key: Localization key of its description.
+        role: Whether it's a role rather than a single permission.
+        includes: Permissions it includes, empty for most single permissions.
+    """
+
+    permission: str
+    description_key: str
+    role: bool
+    includes: list[str]
+
+
+class ElevatedAccount(Schema):
+    """An account holding staff permissions.
+
+    Attributes:
+        account: The account with its badges.
+        permissions: Permissions it was granted, roles not expanded.
+    """
+
+    account: TaggedAccount
+    permissions: list[str]
 
 
 class StaffAction(Schema):
@@ -781,3 +938,154 @@ class Limits(Schema):
     text: dict[str, int]
     rating: dict[str, int]
     min_music_seconds: float
+
+
+class ResourceFile(Schema):
+    """A resource file as Sonolus locates it.
+
+    Attributes:
+        hash: SHA-1 of the file.
+        url: Where to download it.
+    """
+
+    hash: str
+    url: str
+
+
+class Resource(Schema):
+    """An engine, skin, particle or effect.
+
+    Attributes:
+        kind: engine, skin, particle or effect.
+        name: Sonolus item name, unique within the kind.
+        official: Whether it's one of ours from the repo; those have no owner.
+        outdated: Whether its files were uploaded under an older Sonolus version than the current one.
+        version: Sonolus item version its files were uploaded under.
+        title: Title.
+        subtitle: Subtitle.
+        description: Description.
+        author: The credit of an official one, the owner as ``username#handle`` otherwise.
+        owner: Uploading account, None for official ones.
+        thumbnail: Thumbnail image.
+        files: The other files keyed by Sonolus item field, like data, texture or playData.
+        settings: Kind-specific settings, only official ones have any set.
+        created_at: When it was created.
+        updated_at: When it last changed.
+        is_own: Whether the caller owns it, only filled in on the details of one resource.
+    """
+
+    kind: str
+    name: str
+    official: bool
+    outdated: bool
+    version: int
+    title: str
+    subtitle: str
+    description: str
+    author: str
+    owner: AccountSummary | None
+    thumbnail: ResourceFile
+    files: dict[str, ResourceFile]
+    settings: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+    is_own: bool = False
+
+
+class ReportReasons(Schema):
+    """Preset reasons each report target accepts; replays take an explanation instead.
+
+    Attributes:
+        chart: Reasons for reporting a chart.
+        comment: Reasons for reporting a comment.
+        resource: Reasons for reporting a community resource.
+    """
+
+    chart: list[str]
+    comment: list[str]
+    resource: list[str]
+
+
+class Report(Schema):
+    """A report of a chart, a comment or a replay, for staff.
+
+    Attributes:
+        id: Report id.
+        target_type: chart, comment, replay or resource.
+        chart: The chart, or the one the comment or replay is on; None when the caller can't see it
+            and for resources.
+        comment: The reported comment, None for other targets or once it is purged.
+        record: The reported leaderboard record, None for other targets or once it is deleted.
+        resource: The reported resource, None for other targets or once it is deleted.
+        reporter: Reporting account, None once it is deleted.
+        reason: Preset reason, None for replays.
+        explanation: The reporter's own words.
+        status: open, resolved or dismissed.
+        resolver: Staff member who closed it, None while open, for the admin key or once deleted.
+        note: Staff note left when closing it.
+        resolved_at: When it was closed.
+        created_at: When it was sent.
+    """
+
+    id: int
+    target_type: Literal["chart", "comment", "replay", "resource"]
+    chart: Chart | None = None
+    comment: Comment | None = None
+    record: LeaderboardRecord | None = None
+    resource: Resource | None = None
+    reporter: AccountSummary | None = None
+    reason: str | None = None
+    explanation: str | None = None
+    status: Literal["open", "resolved", "dismissed"]
+    resolver: AccountSummary | None = None
+    note: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+
+
+class SpotlightNomination(Schema):
+    """A staff member's nomination for Spotlight, or for removal from it.
+
+    Attributes:
+        nominator: Nominating account.
+        created_at: When it was nominated.
+    """
+
+    nominator: AccountSummary
+    created_at: datetime
+
+
+class ChartSpotlight(Schema):
+    """A chart's Spotlight nominations, for staff.
+
+    Attributes:
+        needed: Nominations that make a chart a Spotlight Chart, or remove it.
+        own: Whether the caller owns or collaborates on it, so may not nominate it.
+        nominations: Nominations for Spotlight, oldest first.
+        removal_nominations: Nominations for removal from Spotlight, oldest first.
+    """
+
+    needed: int
+    own: bool
+    nominations: list[SpotlightNomination]
+    removal_nominations: list[SpotlightNomination]
+
+
+class NominatedChart(Schema):
+    """A chart waiting for enough Spotlight nominations, or removal nominations.
+
+    Attributes:
+        chart: The chart.
+        nominations: Nominations so far.
+        needed: Nominations it takes.
+        nominated: Whether the caller nominated it.
+        own: Whether the caller owns or collaborates on it, so may not nominate it.
+        latest: When it was last nominated.
+    """
+
+    chart: Chart
+    nominations: int
+    needed: int
+    nominated: bool
+    own: bool
+    latest: datetime

@@ -3,6 +3,7 @@ import asyncio
 
 from app.database import charts as charts_db
 from app.database import notifications as notifications_db
+from app.notifications import SEVERITIES
 from app.services.chart_access import CHART_ID_PATTERN
 from scripts._common import (
     add_config_argument,
@@ -50,7 +51,7 @@ async def run(args: argparse.Namespace) -> None:
             user_id = account.sonolus_id
 
         row = await notifications_db.create_notification(
-            connection, user_id, args.title, args.content
+            connection, user_id, args.severity, title=args.title, content=args.content
         )
         if row is None:
             print(f"No account found for sonolus_id {user_id}.")
@@ -72,6 +73,12 @@ def main() -> None:
     target.add_argument("--chart-id", help="send to the owner of this chart")
     p.add_argument("--title", required=True, help="Notification title")
     p.add_argument("--content", default=None, help="Notification body")
+    p.add_argument(
+        "--severity",
+        choices=SEVERITIES,
+        default="moderate",
+        help="how urgent it is; critical ones block the player in game until read",
+    )
     args = p.parse_args()
     if not args.title.strip():
         p.error("--title must not be empty")

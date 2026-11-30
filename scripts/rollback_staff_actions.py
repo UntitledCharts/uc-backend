@@ -30,8 +30,13 @@ ROLLBACK_HANDLERS: dict[str, str] = {
         UPDATE comments SET deleted_at = NULL WHERE id = $1::int AND deleted_at IS NOT NULL;
     """,
     "staff_pick": """
-        UPDATE charts SET staff_pick = $1::bool, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $2 AND COALESCE(staff_pick, false) IS DISTINCT FROM $1::bool;
+        UPDATE charts SET chart_tier = CASE WHEN $1::bool THEN 1 ELSE 0 END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2 AND (chart_tier >= 1) IS DISTINCT FROM $1::bool;
+    """,
+    "chart_tier": """
+        UPDATE charts SET chart_tier = $1::text::int, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2 AND chart_tier IS DISTINCT FROM $1::text::int;
     """,
     "constant_rerate": """
         UPDATE charts SET rating = $1::decimal, updated_at = CURRENT_TIMESTAMP
@@ -55,7 +60,24 @@ ROLLBACK_HANDLERS: dict[str, str] = {
 _TARGET_ONLY_ACTIONS = {"comment_delete", "delete", "undelete"}
 _BOOL_VALUE_ACTIONS = {"ban", "staff_pick"}
 _INT_TARGET_ACTIONS = {"comment_delete"}
-IRREVERSIBLE_ACTIONS = {"account_delete", "leaderboard_delete", "chart_purge"}
+IRREVERSIBLE_ACTIONS = {
+    "account_delete",
+    "leaderboard_delete",
+    "chart_purge",
+    "edit_metadata",
+    "notice",
+    "review",
+    "unreview",
+    "report_resolve",
+    "report_dismiss",
+    "spotlight_nominate",
+    "spotlight_withdraw",
+    "spotlight_removal_nominate",
+    "spotlight_removal_withdraw",
+    "resource_edit",
+    "resource_files",
+    "resource_delete",
+}
 
 RollbackFunction = Callable[[asyncpg.Connection, asyncpg.Record], Awaitable[Outcome]]
 

@@ -543,6 +543,7 @@ async def tombstone_account(connection: Connection, sonolus_id: str) -> None:
         "DELETE FROM promotion_user_views WHERE sonolus_id = $1",
         "DELETE FROM account_settings WHERE sonolus_id = $1",
         "DELETE FROM account_badges WHERE sonolus_id = $1",
+        "DELETE FROM resources WHERE owner_id = $1",
         """
         UPDATE accounts
         SET banned = true, profile_hash = NULL, banner_hash = NULL, description = NULL,

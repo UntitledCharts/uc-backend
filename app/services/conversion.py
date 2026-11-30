@@ -15,7 +15,7 @@ ZIP_MAGIC = b"PK\x03\x04"
 EXIT_REJECTED = 3
 EXIT_OUT_OF_MEMORY = 4
 EXIT_ORPHANED = 5
-SECONDS_HEADER = struct.Struct("<d")
+RESULT_HEADER = struct.Struct("<d?")
 PR_SET_PDEATHSIG = 1
 
 
@@ -199,6 +199,28 @@ def convert_chart(raw: bytes, limit: int) -> tuple[bytes, float]:
     raise ConversionError(400, "error.chart.unsupported_format", format=detected)
 
 
+def level_data_uses_dynamic_stages(level_data: bytes, limit: int) -> bool:
+    """Check next_sekai level data for dynamic stage features.
+
+    Args:
+        level_data: Gzipped or plain next_sekai level data.
+        limit: Largest decompressed size accepted.
+
+    Returns:
+        bool: Whether the chart uses dynamic stages.
+    """
+    from app.services.dynamic_stages import uses_dynamic_stages
+
+    text = inflate_limited(level_data, limit) if level_data[:2] == GZIP_MAGIC else level_data
+    if len(text) > limit:
+        raise ConversionError(413, "error.file.decompressed_too_large", limit=limit)
+    try:
+        parsed = json.loads(text)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ConversionError(400, "error.chart.invalid_level_data") from None
+    return uses_dynamic_stages(parsed)
+
+
 def confine(memory_limit: int, parent_pid: int) -> None:
     """Tie this child to its parent's life, cap its memory and make it the first OOM victim on Linux.
 
@@ -224,18 +246,19 @@ def confine(memory_limit: int, parent_pid: int) -> None:
 
 
 def main() -> None:
-    """Convert the chart on stdin to its length and gzipped level data on stdout, as a child."""
+    """Convert the chart on stdin to its length, dynamic stage flag and level data on stdout."""
     limit, memory_limit, parent_pid = (int(argument) for argument in sys.argv[1:4])
     confine(memory_limit, parent_pid)
     try:
         level_data, seconds = convert_chart(sys.stdin.buffer.read(), limit)
+        dynamic_stages = level_data_uses_dynamic_stages(level_data, limit)
     except ConversionError as error:
         sys.stderr.write(error.to_json() + "\n")
         sys.stderr.flush()
         sys.exit(EXIT_REJECTED)
     except MemoryError:
         os._exit(EXIT_OUT_OF_MEMORY)
-    sys.stdout.buffer.write(SECONDS_HEADER.pack(seconds))
+    sys.stdout.buffer.write(RESULT_HEADER.pack(seconds, dynamic_stages))
     sys.stdout.buffer.write(level_data)
     sys.stdout.buffer.flush()
 

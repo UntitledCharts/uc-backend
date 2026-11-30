@@ -29,7 +29,17 @@ Channel = Literal[
     "new_uploads",
     "comments",
     "staff_actions",
+    "reviews",
+    "reports",
+    "spotlights",
 ]
+
+
+REVIEW_TITLES = {
+    "added": "Chart reviewed",
+    "updated": "Chart review updated",
+    "removed": "Chart review removed",
+}
 
 
 def escape_markdown(text: str | None) -> str:
@@ -225,7 +235,7 @@ class DiscordBot:
                     title=escape_markdown(chart.title),
                     description=(
                         f"- *{escape_markdown(chart.artists)}*\n"
-                        f"譜面作者 / Charted by: `{escape_markdown(chart.charter)}`\n\n"
+                        f"譜面作者 / Charted by: `{chart.charter}`\n\n"
                         f"今すぐプレイ！ / Play it now!\n{self.level_link(chart.chart_id)}"
                     ),
                     color="YELLOW",
@@ -251,9 +261,9 @@ class DiscordBot:
                 embed(
                     title="Chart visibility change",
                     description=(
-                        f"The chart `{escape_markdown(chart.title)}` (`{escape_markdown(chart.charter)}`) "
+                        f"The chart `{chart.title}` (`{chart.charter}`) "
                         f"was changed to `{new}` from `{previous}`.\n\n"
-                        f"{self.level_link(chart.chart_id)}\n\nAction by `{escape_markdown(actor)}`"
+                        f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
                     ),
                     color=color,
                     thumbnail=chart.jacket_url,
@@ -274,17 +284,17 @@ class DiscordBot:
         """
         if publish_seconds is None:
             description = (
-                f"Scheduled publish was **removed** for chart `{escape_markdown(chart.title)}` "
-                f"(`{escape_markdown(chart.charter)}`).\n\n"
-                f"{self.level_link(chart.chart_id)}\n\nAction by `{escape_markdown(actor)}`"
+                f"Scheduled publish was **removed** for chart `{chart.title}` "
+                f"(`{chart.charter}`).\n\n"
+                f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
             )
             color = "ORANGE"
         else:
             description = (
-                f"New **scheduled publish** set for chart `{escape_markdown(chart.title)}` "
-                f"(`{escape_markdown(chart.charter)}`).\n\n"
+                f"New **scheduled publish** set for chart `{chart.title}` "
+                f"(`{chart.charter}`).\n\n"
                 f"Publish time: <t:{publish_seconds}:F>  (<t:{publish_seconds}:R>)\n\n"
-                f"{self.level_link(chart.chart_id)}\n\nAction by `{escape_markdown(actor)}`"
+                f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
             )
             color = "GREEN"
         self.post(
@@ -313,7 +323,7 @@ class DiscordBot:
                     title=escape_markdown(chart.title),
                     description=(
                         f"- *{escape_markdown(chart.artists)}*\n"
-                        f"譜面作者 / Charted by: `{escape_markdown(chart.charter)}`\n\n"
+                        f"譜面作者 / Charted by: `{chart.charter}`\n\n"
                         f"新着譜面 / New chart!\n{self.level_link(chart.chart_id)}"
                     ),
                     color="GREEN",
@@ -336,8 +346,8 @@ class DiscordBot:
                 embed(
                     title="New upload",
                     description=(
-                        f"`{escape_markdown(chart.title)}` (`{escape_markdown(chart.charter)}`) "
-                        f"was uploaded by `{escape_markdown(uploader)}`.\n\n{self.level_link(chart.chart_id)}"
+                        f"`{chart.title}` (`{chart.charter}`) "
+                        f"was uploaded by `{uploader}`.\n\n{self.level_link(chart.chart_id)}"
                     ),
                     color="BLUE",
                     thumbnail=chart.jacket_url,
@@ -360,14 +370,165 @@ class DiscordBot:
                 embed(
                     title="New comment",
                     description=(
-                        f"`{escape_markdown(commenter)}` on `{escape_markdown(chart.title)}` "
-                        f"(`{escape_markdown(chart.charter)}`):\n\n>>> {escape_markdown(content[:3500])}\n\n"
+                        f"`{commenter}` on `{chart.title}` "
+                        f"(`{chart.charter}`):\n\n>>> {escape_markdown(content[:3500])}\n\n"
                         f"{self.level_link(chart.chart_id)}"
                     ),
                     color="BLUE",
                     thumbnail=chart.jacket_url,
                     timestamp=True,
                 )
+            ],
+        )
+
+    def chart_review(
+        self,
+        chart: ChartSummary,
+        actor: str,
+        change: Literal["added", "updated", "removed"],
+        note: str | None,
+        revision: int,
+        reviews: int,
+    ) -> None:
+        """Announce a review being added, updated or removed.
+
+        Args:
+            chart: The reviewed chart.
+            actor: The reviewer.
+            change: What happened to the review.
+            note: The reviewer's note, None without one.
+            revision: The reviewed revision.
+            reviews: How many reviews that revision has now.
+        """
+        lines = [
+            f"`{chart.title}` (`{chart.charter}`)",
+            self.level_link(chart.chart_id),
+        ]
+        if note:
+            lines.append(f"Note: {escape_markdown(note[:1000])}")
+        lines.append(f"Revision: `{revision}`, reviews: `{reviews}`")
+        lines.append(f"By `{actor}`")
+        self.post(
+            "reviews",
+            [
+                embed(
+                    title=REVIEW_TITLES[change],
+                    description="\n".join(lines),
+                    color="ORANGE" if change == "removed" else "GREEN",
+                    thumbnail=chart.jacket_url,
+                    timestamp=True,
+                )
+            ],
+        )
+
+    def report_resource(
+        self,
+        kind: str,
+        name: str,
+        title: str,
+        author: str,
+        reason: str,
+        explanation: str | None,
+        reporter: str,
+        thumbnail: str,
+    ) -> None:
+        """Announce a new report of a community resource.
+
+        Args:
+            kind: skin, particle or effect.
+            name: Resource name.
+            title: Resource title.
+            author: Owner as ``username#handle``.
+            reason: Preset reason.
+            explanation: The reporter's own words.
+            reporter: The reporting account.
+            thumbnail: Public URL of its thumbnail.
+        """
+        lines = [
+            f"`{title}` (`{author}`)",
+            f"Reported: `{kind} {name}`",
+            f"Reason: `{reason}`",
+        ]
+        if explanation:
+            lines.append(f"Explanation: {escape_markdown(explanation[:1000])}")
+        lines.append(f"By `{reporter}`")
+        self.post(
+            "reports",
+            [
+                embed(
+                    title="New report",
+                    description="\n".join(lines),
+                    color="RED",
+                    thumbnail=thumbnail,
+                    timestamp=True,
+                )
+            ],
+        )
+
+    def report(
+        self,
+        chart: ChartSummary,
+        target: str,
+        reason: str | None,
+        explanation: str | None,
+        reporter: str,
+    ) -> None:
+        """Announce a new report.
+
+        Args:
+            chart: The reported chart, or the one the comment or replay is on.
+            target: What was reported, such as "comment #12".
+            reason: Preset reason, None for replays.
+            explanation: The reporter's own words.
+            reporter: The reporting account.
+        """
+        lines = [
+            f"`{chart.title}` (`{chart.charter}`)",
+            self.level_link(chart.chart_id),
+            f"Reported: `{target}`",
+        ]
+        if reason:
+            lines.append(f"Reason: `{reason}`")
+        if explanation:
+            lines.append(f"Explanation: {escape_markdown(explanation[:1000])}")
+        lines.append(f"By `{reporter}`")
+        self.post(
+            "reports",
+            [
+                embed(
+                    title="New report",
+                    description="\n".join(lines),
+                    color="RED",
+                    thumbnail=chart.jacket_url,
+                    timestamp=True,
+                )
+            ],
+        )
+
+    def spotlight(self, chart: ChartSummary) -> None:
+        """Announce a new Spotlight Chart.
+
+        Args:
+            chart: The chart that became a Spotlight Chart.
+        """
+        self.post(
+            "spotlights",
+            [
+                embed(
+                    description="## ✨ 新着 Spotlight Chart! / New Spotlight Chart!",
+                    color="PURPLE",
+                ),
+                embed(
+                    title=escape_markdown(chart.title),
+                    description=(
+                        f"- *{escape_markdown(chart.artists)}*\n"
+                        f"譜面作者 / Charted by: `{chart.charter}`\n\n"
+                        f"今すぐプレイ！ / Play it now!\n{self.level_link(chart.chart_id)}"
+                    ),
+                    color="YELLOW",
+                    thumbnail=chart.jacket_url,
+                    timestamp=True,
+                ),
             ],
         )
 
@@ -391,14 +552,14 @@ class DiscordBot:
             new_value: Value after the action.
         """
         lines = [
-            f"Action: `{escape_markdown(action)}`",
-            f"Target: `{escape_markdown(target_type)}` `{escape_markdown(target_id)}`",
+            f"Action: `{action}`",
+            f"Target: `{target_type}` `{target_id}`",
         ]
         if previous_value is not None:
-            lines.append(f"Before: `{escape_markdown(previous_value[:500])}`")
+            lines.append(f"Before: `{previous_value[:500]}`")
         if new_value is not None:
-            lines.append(f"After: `{escape_markdown(new_value[:500])}`")
-        lines.append(f"Action by `{escape_markdown(actor)}`")
+            lines.append(f"After: `{new_value[:500]}`")
+        lines.append(f"Action by `{actor}`")
         self.post(
             "staff_actions",
             [

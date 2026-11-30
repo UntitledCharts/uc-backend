@@ -107,26 +107,31 @@ class Principal:
                 raise unauthorized()
             raise forbidden("error.staff.permission_required", permission=permission)
 
-    def outranks(self, target_permissions: frozenset[str]) -> bool:
+    def outranks(self, target_permissions: frozenset[str], strict: bool = False) -> bool:
         """Check the staff hierarchy against a target account.
 
         Args:
             target_permissions: Staff permissions of the target account.
+            strict: Also require a permission the target doesn't hold, so equals fail.
 
         Returns:
-            bool: Whether the caller holds every permission the target holds.
+            bool: Whether the caller holds every permission the target holds, and more when
+            ``strict``.
         """
         if self.is_admin_key:
             return True
+        if strict:
+            return target_permissions < self.permissions
         return target_permissions <= self.permissions
 
-    def require_outranks(self, target_permissions: frozenset[str]) -> None:
+    def require_outranks(self, target_permissions: frozenset[str], strict: bool = False) -> None:
         """Fail when the target holds a permission the caller lacks.
 
         Args:
             target_permissions: Staff permissions of the target account.
+            strict: Also fail when the target holds exactly the caller's permissions.
         """
-        if not self.outranks(target_permissions):
+        if not self.outranks(target_permissions, strict):
             raise forbidden("error.staff.target_outranks")
 
     def has_scope(self, scope: str) -> bool:

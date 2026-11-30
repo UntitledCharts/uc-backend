@@ -10,8 +10,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.auth.principal import ADMIN_KEY_HEADER, SONOSERVER_KEY_HEADER
 from app.auth.sonolus import load_sonolus_key
 from app.context import AppContext
 from app.database.core import Database, check_schema_version
@@ -26,7 +27,11 @@ from app.routers import (
     me,
     oauth,
     og,
+    reports,
+    resources,
     sessions,
+    spotlight,
+    tags,
 )
 from app.services.conversion_runner import ConversionChildren
 from app.services.crypto import TokenCipher
@@ -34,9 +39,45 @@ from app.services.discord_bot import DiscordBot
 from app.services.storage import Storage
 from app.services.worker import worker_loop
 from app.settings import Config, Constants, load_config, load_constants
+from app.tags import official_tags
 
 CONFIG_ENV = "UC_BACKEND_CONFIG"
 CONSTANTS_ENV = "UC_BACKEND_CONSTANTS"
+
+
+CREDENTIAL_HEADERS = {b"authorization", ADMIN_KEY_HEADER.encode(), SONOSERVER_KEY_HEADER.encode()}
+
+
+def private_responses(app: ASGIApp) -> ASGIApp:
+    """Keep shared caches from storing what a request with credentials gets back.
+
+    Routes that set their own Cache-Control keep it.
+
+    Args:
+        app: The app.
+
+    Returns:
+        ASGIApp: The wrapped app.
+    """
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not any(
+            name in CREDENTIAL_HEADERS for name, _ in scope["headers"]
+        ):
+            await app(scope, receive, send)
+            return
+
+        async def send_private(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(name.lower() == b"cache-control" for name, _ in headers):
+                    headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await app(scope, receive, send_private)
+
+    return wrapped
 
 
 def create_app(config: Config, constants: Constants) -> ASGIApp:
@@ -50,6 +91,7 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
         ASGIApp: The application.
     """
     Image.MAX_IMAGE_PIXELS = constants.images.max_pixels
+    official_tags()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -116,8 +158,12 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
         me,
         accounts,
         badges,
+        tags,
         charts,
         chart_social,
+        reports,
+        spotlight,
+        resources,
         global_routes,
         oauth,
         og,
@@ -125,7 +171,7 @@ def create_app(config: Config, constants: Constants) -> ASGIApp:
     ):
         app.include_router(module.router)
     asgi: ASGIApp = CORSMiddleware(
-        app,
+        private_responses(app),
         allow_origins=config.server.cors_origins,
         allow_credentials=False,
         allow_methods=["*"],

@@ -12,13 +12,19 @@ from pydantic import Field, ValidationError, model_validator
 
 from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
+from app.difficulties import Difficulty
 from app.database import accounts as accounts_db
 from app.database import charts as charts_db
+from app.database import collaborators as collaborators_db
 from app.database import leaderboards as leaderboards_db
+from app.database import reviews as reviews_db
+from app.database import staff_actions as staff_actions_db
+from app.database import visibility_changes as visibility_changes_db
 from app.database.charts import ChartFilters, SortBy
+from app.database.core import Connection
 from app.errors import ApiError, bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
-from app.services import audio, chart_files, conversion_runner, purge, staff_log
+from app.services import audio, chart_files, conversion_runner, notify, purge, staff_log
 from app.services.chart_access import (
     ChartAccess,
     check_chart_id,
@@ -26,9 +32,23 @@ from app.services.chart_access import (
     require_outranks_owner,
 )
 from app.services.uploads import read_limited
+from app.tag_query import TagExpression, tags_in
+from app.tag_query import parse as parse_tag_query
+from app.tags import (
+    automatic_part,
+    automatic_tags,
+    combine,
+    exclusive_tags,
+    manual_part,
+    manual_tag_names,
+    official_tag_names,
+)
 
 router = APIRouter(prefix="/v1/charts", tags=["charts"])
 
+MAX_CHART_TIER = 2
+# comma-separated staff tiers, empty for none: 0 not picked, 1 staff pick, 2 Spotlight Chart
+ChartTiers = Annotated[str | None, Query(max_length=20)]
 ListStatus = Literal["PUBLIC", "PUBLIC_MINE", "UNLISTED", "PRIVATE", "ALL"]
 BIGINT_MIN = -(2**63)
 BIGINT_MAX = 2**63 - 1
@@ -44,7 +64,9 @@ class ChartMetadata(schemas.Schema):
         title: Title.
         author: Free-text charter name.
         artists: Artists.
-        tags: Tags.
+        tags: Official tags; automatic ones are ignored, the server sets those.
+        custom_tags: The owner's own tags.
+        difficulty: Difficulty name; needed before the chart can go public.
         description: Description.
         status: Visibility to upload the chart with.
         includes_background: Ignored, accepted for compatibility.
@@ -56,6 +78,8 @@ class ChartMetadata(schemas.Schema):
     author: str
     artists: str
     tags: list[str] | None = None
+    custom_tags: list[str] | None = None
+    difficulty: Difficulty | None = None
     description: str | None = None
     status: Literal["PRIVATE", "UNLISTED"] = "PRIVATE"
     includes_background: bool = False
@@ -67,11 +91,13 @@ class ChartEdit(schemas.Schema):
 
     Attributes:
         author: Free-text charter name.
-        rating: Difficulty rating.
+        rating: Difficulty rating; whole numbers unless the caller holds chart.metadata.
         title: Title.
         artists: Artists.
         description: Description; one that's set can be changed but not cleared.
-        tags: Tags, empty to clear them.
+        tags: Official tags, empty to clear them; automatic ones are ignored.
+        custom_tags: The owner's own tags, empty to clear them.
+        difficulty: Difficulty name, null to clear it while the chart isn't public or scheduled.
         includes_chart: A new chart file is attached.
         includes_jacket: A new jacket is attached.
         includes_audio: New audio is attached.
@@ -81,11 +107,13 @@ class ChartEdit(schemas.Schema):
     """
 
     author: str | None = None
-    rating: int | None = None
+    rating: Decimal | None = Field(default=None, allow_inf_nan=False)
     title: str | None = None
     artists: str | None = None
     description: str | None = None
     tags: list[str] | None = None
+    custom_tags: list[str] | None = None
+    difficulty: Difficulty | None = None
     includes_chart: bool = False
     includes_jacket: bool = False
     includes_audio: bool = False
@@ -102,11 +130,15 @@ class VisibilityBody(schemas.Schema):
         publish_at: When an unlisted or private chart goes public, None to cancel its schedule;
             leave it out to keep the schedule as it is.
         force: Skip the preview rule; needs the chart.visibility permission.
+        notice: Moderator notice the owner reviews before going public again, None or blank to
+            clear it, left out to keep it; needs the chart.visibility permission and a status that
+            isn't public.
     """
 
     status: Literal["PUBLIC", "UNLISTED", "PRIVATE"]
     publish_at: datetime | None = None
     force: bool = False
+    notice: str | None = None
 
     @model_validator(mode="after")
     def _public_has_no_schedule(self) -> "VisibilityBody":
@@ -148,24 +180,24 @@ class ScheduleBody(schemas.Schema):
     force: bool = False
 
 
-class StaffPickBody(schemas.Schema):
-    """Staff pick flag.
+class TierBody(schemas.Schema):
+    """New staff tier.
 
     Attributes:
-        value: Whether the chart is staff picked.
+        tier: 0 not picked, 1 staff pick, 2 Spotlight Chart (needs chart.force_spotlight).
     """
 
-    value: bool
+    tier: int = Field(ge=0, le=MAX_CHART_TIER)
 
 
-class RatingBody(schemas.Schema):
-    """New rating.
+class ReviewBody(schemas.Schema):
+    """A review.
 
     Attributes:
-        rating: Difficulty rating.
+        note: The reviewer's note, None or empty for none.
     """
 
-    rating: Decimal = Field(allow_inf_nan=False)
+    note: str | None = None
 
 
 def viewer_of(access: ChartAccess) -> schemas.ChartViewer:
@@ -198,30 +230,146 @@ def details(context: AppContext, access: ChartAccess) -> schemas.ChartDetails:
         access.chart,
         context.storage,
         show_deleted=access.can_view_hidden or access.is_owner,
+        show_notice=access.has_chart_permission("visibility")
+        or access.can_view_hidden
+        or access.principal.has_permission("chart.visibility"),
     )
     return schemas.ChartDetails(**base.model_dump(), viewer=viewer_of(access))
 
 
-def check_text(context: AppContext, values: dict[str, str | None], tags: list[str] | None) -> None:
+PREVIEW_LENGTH_SLACK = 0.1
+STAFF_EDITABLE_FIELDS = frozenset(
+    {"author", "rating", "title", "artists", "description", "tags", "custom_tags", "difficulty"}
+)
+REVISION_FILES = {
+    "chart_file_hash": "chart",
+    "music_file_hash": "audio",
+    "preview_file_hash": "preview",
+    "jacket_file_hash": "jacket",
+    "background_file_hash": "background",
+}
+METADATA_COLUMNS = {
+    "chart_author": "charter",
+    "rating": "rating",
+    "difficulty": "difficulty",
+    "title": "title",
+    "artists": "artists",
+    "description": "description",
+    "tags": "tags",
+    "custom_tags": "custom_tags",
+}
+
+
+def check_text(
+    context: AppContext, values: dict[str, str | None], custom_tags: list[str] | None
+) -> None:
     """Enforce text length limits.
 
     Args:
         context: App context.
         values: Text fields keyed by limit name.
-        tags: Tags, if given.
+        custom_tags: The owner's own tags, if given.
     """
     limits = context.constants.text
     for field, value in values.items():
         if value is not None and len(value) > limits.max_lengths[field]:
             raise bad_request("error.text.too_long", field=field, limit=limits.max_lengths[field])
-    if tags is not None:
-        if len(tags) > limits.max_tags:
+    if custom_tags is not None:
+        if len(custom_tags) > limits.max_tags:
             raise bad_request("error.text.too_many_tags", limit=limits.max_tags)
-        for tag in tags:
+        for tag in custom_tags:
             if len(tag) > limits.max_lengths["tag"]:
                 raise bad_request(
                     "error.text.too_long", field="tag", limit=limits.max_lengths["tag"]
                 )
+
+
+def revision_changes_of(chart: charts_db.ChartRow, values: dict[str, object]) -> list[str]:
+    """List what an edit changes that starts a new revision.
+
+    Args:
+        chart: The chart before the edit.
+        values: Columns the edit writes.
+
+    Returns:
+        list[str]: Any of rating, difficulty, tags, title, artists and the changed file kinds;
+            empty when nothing starts a revision.
+    """
+    changes: list[str] = []
+    if "rating" in values and values["rating"] != chart.rating:
+        changes.append("rating")
+    if "difficulty" in values and values["difficulty"] != chart.difficulty:
+        changes.append("difficulty")
+    tags = values.get("tags")
+    if isinstance(tags, list) and set(tags) != set(chart.tags):
+        changes.append("tags")
+    for column in ("title", "artists"):
+        if column in values and values[column] != getattr(chart, column):
+            changes.append(column)
+    changes.extend(kind for column, kind in REVISION_FILES.items() if column in values)
+    return changes
+
+
+def check_official_tags(tags: list[str]) -> list[str]:
+    """Check chosen official tags, dropping automatic ones the server sets itself.
+
+    Args:
+        tags: Tags sent by the client.
+
+    Returns:
+        list[str]: The chosen tags without repeats.
+    """
+    known = official_tag_names()
+    manual = manual_tag_names()
+    chosen: list[str] = []
+    for tag in tags:
+        if tag not in known:
+            raise bad_request("error.chart.unknown_tag", tag=tag)
+        if tag in manual and tag not in chosen:
+            chosen.append(tag)
+    for tag in chosen:
+        clash = next((other for other in exclusive_tags(tag) if other in chosen), None)
+        if clash is not None:
+            raise bad_request("error.chart.exclusive_tags", tag=tag, other=clash)
+    return chosen
+
+
+def chart_automatic_tags(context: AppContext, seconds: float, dynamic_stages: bool) -> list[str]:
+    """Work out the tags the server sets on a chart.
+
+    Args:
+        context: App context.
+        seconds: Time of the chart's last note.
+        dynamic_stages: Whether the chart uses dynamic stage features.
+
+    Returns:
+        list[str]: The automatic tags.
+    """
+    limits = context.constants.charts
+    return automatic_tags(
+        seconds, dynamic_stages, limits.long_chart_seconds, limits.short_chart_seconds
+    )
+
+
+def read_tag_query(text: str | None) -> TagExpression | None:
+    """Parse a tag query parameter.
+
+    Args:
+        text: JSON tag expression, None for no tag filter.
+
+    Returns:
+        TagExpression | None: The expression.
+    """
+    if text is None or not text.strip():
+        return None
+    try:
+        expression = parse_tag_query(text)
+    except ValueError as error:
+        raise bad_request("error.chart.invalid_tag_query", reason=str(error)) from None
+    unknown = sorted(tags_in(expression) - official_tag_names())
+    if unknown:
+        raise bad_request("error.chart.unknown_tag", tag=unknown[0])
+    return expression
 
 
 def check_rating(context: AppContext, rating: Decimal | int) -> None:
@@ -238,6 +386,26 @@ def check_rating(context: AppContext, rating: Decimal | int) -> None:
     exponent = value.normalize().as_tuple().exponent
     if isinstance(exponent, int) and -exponent > limits.decimal_places:
         raise bad_request("error.chart.rating_precision", decimal_places=limits.decimal_places)
+
+
+def parse_tiers(value: str | None) -> frozenset[int] | None:
+    """Read a comma-separated staff tier filter.
+
+    Args:
+        value: Submitted tiers, empty for none, None for any.
+
+    Returns:
+        frozenset[int] | None: The tiers, None for no filter.
+    """
+    if value is None:
+        return None
+    try:
+        tiers = frozenset(int(part) for part in value.split(",") if part.strip())
+    except ValueError:
+        raise bad_request("error.chart.invalid_tiers") from None
+    if any(tier < 0 or tier > MAX_CHART_TIER for tier in tiers):
+        raise bad_request("error.chart.invalid_tiers")
+    return tiers
 
 
 def parse_json_form(model: type[schemas.Schema], data: str) -> schemas.Schema:
@@ -364,23 +532,31 @@ async def process_audio(context: AppContext, data: bytes, preview: bool) -> byte
         raise bad_request(error.code, field="preview_file" if preview else "audio_file") from None
 
 
-async def check_music_length(context: AppContext, data: bytes) -> None:
-    """Reject songs shorter than the minimum length.
+async def check_audio_length(context: AppContext, data: bytes, preview: bool) -> None:
+    """Reject songs shorter than the minimum length and previews longer than the maximum.
 
     Args:
         context: App context.
         data: Uploaded MP3.
+        preview: Whether the file is a preview.
     """
     constants = context.constants.audio
+    field = "preview_file" if preview else "audio_file"
     seconds = await run_audio_job(
         context, functools.partial(audio.duration_seconds, data, constants)
     )
     if seconds is None:
-        raise bad_request("error.file.invalid_audio_type", field="audio_file")
-    if seconds < constants.min_music_seconds:
+        raise bad_request("error.file.invalid_audio_type", field=field)
+    if preview and seconds > constants.max_preview_seconds + PREVIEW_LENGTH_SLACK:
+        raise bad_request(
+            "error.file.preview_too_long",
+            field=field,
+            max_seconds=constants.max_preview_seconds,
+        )
+    if not preview and seconds < constants.min_music_seconds:
         raise bad_request(
             "error.file.audio_too_short",
-            field="audio_file",
+            field=field,
             min_seconds=constants.min_music_seconds,
         )
 
@@ -437,10 +613,11 @@ async def list_charts(
     principal: Annotated[Principal, Depends(auth())],
     page: Annotated[int, Query(ge=0, le=1000000)] = 0,
     status: ListStatus = "PUBLIC",
-    staff_pick: bool | None = None,
+    chart_tiers: ChartTiers = None,
     min_rating: int | None = None,
     max_rating: int | None = None,
-    tags: Annotated[list[str] | None, Query()] = None,
+    tag_query: str | None = None,
+    difficulty: Difficulty | None = None,
     min_likes: Annotated[int | None, Query(ge=0, le=BIGINT_MAX)] = None,
     max_likes: Annotated[int | None, Query(ge=0, le=BIGINT_MAX)] = None,
     min_comments: Annotated[int | None, Query(ge=0, le=BIGINT_MAX)] = None,
@@ -462,11 +639,15 @@ async def list_charts(
         context: App context.
         principal: The caller.
         page: Zero-based page.
-        status: PUBLIC, or the caller's own PUBLIC_MINE, UNLISTED, PRIVATE or ALL charts.
-        staff_pick: Only picked or unpicked charts.
+        status: PUBLIC, or the caller's own PUBLIC_MINE, UNLISTED, PRIVATE or ALL charts; with
+            owner_handle, staff who see hidden charts get that owner's charts of this status.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
         min_rating: Lowest rating level.
         max_rating: Highest rating level.
-        tags: Charts must have all of these tags.
+        tag_query: JSON official tag expression, such as
+            ``{"and": [{"tag": "a"}, {"or": [{"tag": "b"}, {"not": {"tag": "c"}}]}]}``.
+        difficulty: Only charts of this difficulty; any difficulty, or none, when left out.
         min_likes: Fewest likes.
         max_likes: Most likes.
         min_comments: Fewest comments.
@@ -474,10 +655,10 @@ async def list_charts(
         liked_by: Only charts the caller liked.
         commented_on: Only charts the caller commented on.
         title_includes: Title substring.
-        description_includes: Description substring.
+        description_includes: Substring of the description or the custom tags.
         artists_includes: Artists substring.
         author_includes: Substring of ``charter#handle``.
-        meta_includes: Substring of title, description, artists or charter.
+        meta_includes: Substring of title, description, artists, charter, or any tag.
         owner_handle: Only charts of the owner with this handle.
         sort_by: Sort key.
         sort_order: Sort direction.
@@ -487,10 +668,11 @@ async def list_charts(
     """
     filters = ChartFilters(
         status=(None if status == "ALL" else ("PUBLIC" if status == "PUBLIC_MINE" else status)),
-        staff_pick=staff_pick,
+        chart_tiers=parse_tiers(chart_tiers),
         min_rating=min_rating,
         max_rating=max_rating,
-        tags=tags or [],
+        tag_query=read_tag_query(tag_query),
+        difficulty=difficulty,
         min_likes=min_likes,
         max_likes=max_likes,
         min_comments=min_comments,
@@ -503,7 +685,13 @@ async def list_charts(
         sort_by=sort_by,
         sort_order=sort_order,
     )
-    if status != "PUBLIC":
+    if (
+        status != "PUBLIC"
+        and owner_handle is not None
+        and principal.has_permission("chart.view_hidden")
+    ):
+        filters.owner_handle = owner_handle
+    elif status != "PUBLIC":
         account = principal.require_account()
         if status != "PUBLIC_MINE":
             principal.require_scope("chart:read")
@@ -533,14 +721,15 @@ async def list_charts(
 async def random_charts(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth())],
-    staff_pick: bool | None = None,
+    chart_tiers: ChartTiers = None,
 ) -> list[schemas.Chart]:
     """Pick random public charts.
 
     Args:
         context: App context.
         principal: The caller.
-        staff_pick: Only picked or unpicked charts.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
 
     Returns:
         list[schemas.Chart]: The charts.
@@ -550,9 +739,60 @@ async def random_charts(
             connection,
             context.constants.charts.random_count,
             principal.sonolus_id,
-            staff_pick,
+            parse_tiers(chart_tiers),
         )
     return [present.chart(row, context.storage) for row in rows]
+
+
+@router.get("/review-queue", response_model=schemas.Page[schemas.Chart])
+async def review_queue(
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    min_rating: int | None = None,
+    max_rating: int | None = None,
+    tag_query: str | None = None,
+    difficulty: Difficulty | None = None,
+    chart_tiers: ChartTiers = None,
+) -> schemas.Page[schemas.Chart]:
+    """List public charts nobody has reviewed yet, oldest publish first.
+
+    Args:
+        context: App context.
+        principal: The caller.
+        page: Zero-based page.
+        min_rating: Lowest rating level.
+        max_rating: Highest rating level.
+        tag_query: JSON official tag expression, as in the chart listing.
+        difficulty: Only charts of this difficulty; any difficulty, or none, when left out.
+        chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
+            Chart), empty for none.
+
+    Returns:
+        schemas.Page[schemas.Chart]: The page.
+    """
+    principal.require_permission("chart.review")
+    filters = ChartFilters(
+        status="PUBLIC",
+        unreviewed=True,
+        chart_tiers=parse_tiers(chart_tiers),
+        min_rating=min_rating,
+        max_rating=max_rating,
+        tag_query=read_tag_query(tag_query),
+        difficulty=difficulty,
+        sort_by="published_at",
+        sort_order="asc",
+    )
+    page_size = context.constants.charts.page_size
+    async with context.database.connection() as connection:
+        rows, total = await charts_db.list_charts(
+            connection, filters, page, page_size, principal.sonolus_id
+        )
+    return schemas.Page[schemas.Chart](
+        items=[present.chart(row, context.storage) for row in rows],
+        page=page,
+        page_count=present.page_count(total, page_size),
+    )
 
 
 @router.post("", status_code=201, response_model=schemas.Chart)
@@ -598,18 +838,21 @@ async def upload_chart(
             "title": metadata.title,
             "author": metadata.author,
         },
-        metadata.tags,
+        metadata.custom_tags,
     )
+    chosen_tags = check_official_tags(metadata.tags or [])
     check_rating(context, metadata.rating)
     jacket_raw = await read_upload(context, jacket_image, "jacket", "jacket_image")
     chart_raw = await read_upload(context, chart_file, "chart", "chart_file")
     audio_raw = await read_upload(context, audio_file, "audio", "audio_file")
-    await check_music_length(context, audio_raw)
+    await check_audio_length(context, audio_raw, False)
     preview_raw = (
         await read_upload(context, preview_file, "preview", "preview_file")
         if preview_file
         else None
     )
+    if preview_raw is not None:
+        await check_audio_length(context, preview_raw, True)
     background_raw = (
         await read_upload(context, background_image, "background", "background_image")
         if background_image
@@ -665,12 +908,18 @@ async def upload_chart(
                     "chart_author": metadata.author,
                     "title": metadata.title,
                     "artists": metadata.artists,
-                    "tags": metadata.tags or [],
+                    "tags": combine(
+                        chosen_tags,
+                        chart_automatic_tags(context, converted.seconds, converted.dynamic_stages),
+                    ),
+                    "custom_tags": metadata.custom_tags or [],
+                    "difficulty": metadata.difficulty,
                     "chart_seconds": converted.seconds,
                     **hashes,
                 },
                 metadata.status,
             )
+            await reviews_db.add_first_revision(connection, chart_id)
             row = await charts_db.get_chart(connection, chart_id, account.sonolus_id)
             assert row is not None
     except BaseException:
@@ -760,6 +1009,8 @@ async def edit_chart(
         "artists",
         "description",
         "tags",
+        "custom_tags",
+        "difficulty",
     } & sent
     file_flags = {
         "chart": (edit.includes_chart, chart_file),
@@ -790,22 +1041,41 @@ async def edit_chart(
             "title": edit.title,
             "author": edit.author,
         },
-        edit.tags if "tags" in sent else None,
+        edit.custom_tags if "custom_tags" in sent else None,
     )
+    chosen_tags = check_official_tags(edit.tags or []) if "tags" in sent else None
     if "rating" in sent and edit.rating is not None:
-        check_rating(context, edit.rating)
+        try:
+            check_rating(context, edit.rating)
+        except InvalidOperation:
+            raise bad_request("error.chart.rating_out_of_range") from None
+        if not principal.has_permission("chart.metadata") and edit.rating % 1 != 0:
+            raise bad_request("error.chart.rating_precision", decimal_places=0)
     for required in ("author", "title", "artists", "rating"):
         if required in sent and getattr(edit, required) is None:
             raise bad_request("error.chart.field_required", field=required)
 
     async with context.database.connection() as connection:
         access = await load_chart(connection, principal, chart_id)
-    if access.chart.deleted_at is not None:
-        raise not_found("error.chart.not_found")
-    if metadata_fields and not access.has_chart_permission("edit.metadata"):
-        raise forbidden("error.chart.permission_required", permission="edit.metadata")
-    if changes_files and not access.has_chart_permission("edit.files"):
-        raise forbidden("error.chart.permission_required", permission="edit.files")
+        if access.chart.deleted_at is not None:
+            raise not_found("error.chart.not_found")
+        staff_edit = False
+        if metadata_fields and not access.has_chart_permission("edit.metadata"):
+            if not (
+                metadata_fields <= STAFF_EDITABLE_FIELDS
+                and principal.has_permission("chart.metadata")
+            ):
+                raise forbidden("error.chart.permission_required", permission="edit.metadata")
+            staff_edit = True
+        if changes_files and not access.has_chart_permission("edit.files"):
+            raise forbidden("error.chart.permission_required", permission="edit.files")
+        if staff_edit:
+            await require_outranks_owner(connection, access)
+    clears_difficulty = "difficulty" in sent and edit.difficulty is None
+    if clears_difficulty and (
+        access.chart.status == "PUBLIC" or access.chart.scheduled_publish is not None
+    ):
+        raise conflict("error.chart.difficulty_required")
     if "description" in sent and not (edit.description or "").strip() and access.chart.description:
         raise bad_request("error.chart.field_required", field="description")
     chart = access.chart
@@ -823,7 +1093,9 @@ async def edit_chart(
             raw_files[kind] = await read_upload(context, upload, kind, field)
 
     if "audio" in raw_files:
-        await check_music_length(context, raw_files["audio"])
+        await check_audio_length(context, raw_files["audio"], False)
+    if "preview" in raw_files:
+        await check_audio_length(context, raw_files["preview"], True)
     editor_id = principal.require_account().sonolus_id
     cooldown = await reserve_cooldown(context, editor_id) if raw_files else None
     current = {column: getattr(chart, column) for column in charts_db.FILE_COLUMNS}
@@ -832,12 +1104,16 @@ async def edit_chart(
     try:
         new_files: dict[str, tuple[bytes, str]] = {}
         chart_seconds: float | None = None
+        converted_tags: list[str] | None = None
         if "chart" in raw_files:
             converted = await convert(context, request, raw_files["chart"])
             if chart.status == "PUBLIC" or chart.scheduled_publish is not None:
                 require_public_length(context, converted.seconds)
             new_files["chart_file_hash"] = (converted.level_data, "application/gzip")
             chart_seconds = converted.seconds
+            converted_tags = chart_automatic_tags(
+                context, converted.seconds, converted.dynamic_stages
+            )
         if "jacket" in raw_files:
             jacket = await process_jacket(context, raw_files["jacket"])
             new_files["jacket_file_hash"] = (jacket.jacket, "image/png")
@@ -886,13 +1162,15 @@ async def edit_chart(
         if "artists" in sent:
             values["artists"] = edit.artists
         if "rating" in sent:
-            values["rating"] = Decimal(edit.rating or 0)
+            values["rating"] = edit.rating or Decimal(0)
+        if "difficulty" in sent:
+            values["difficulty"] = edit.difficulty
         if "description" in sent:
             values["description"] = (
                 edit.description if edit.description and edit.description.strip() else None
             )
-        if "tags" in sent:
-            values["tags"] = edit.tags or []
+        if "custom_tags" in sent:
+            values["custom_tags"] = edit.custom_tags or []
         if chart_seconds is not None:
             values["chart_seconds"] = chart_seconds
         values.update(
@@ -903,15 +1181,65 @@ async def edit_chart(
             for column in ("chart_file_hash", "music_file_hash")
         )
         async with context.database.transaction() as connection:
-            if chart_seconds is not None:
-                state = await charts_db.lock_publish_state(connection, chart.id)
-                if state is not None and (
-                    state.status == "PUBLIC" or state.scheduled_publish is not None
-                ):
+            state = await charts_db.lock_publish_state(connection, chart.id)
+            locked = await charts_db.get_chart(connection, chart.id)
+            if state is None or locked is None:
+                raise not_found("error.chart.not_found")
+            tags = combine(
+                manual_part(locked.tags) if chosen_tags is None else chosen_tags,
+                automatic_part(locked.tags) if converted_tags is None else converted_tags,
+            )
+            if tags != locked.tags:
+                values["tags"] = tags
+            if (chart_seconds is not None or clears_difficulty) and (
+                state.status == "PUBLIC" or state.scheduled_publish is not None
+            ):
+                if clears_difficulty:
+                    raise conflict("error.chart.difficulty_required")
+                if chart_seconds is not None:
                     require_public_length(context, chart_seconds)
+            revision_changes = revision_changes_of(
+                locked,
+                {column: value for column, value in values.items() if column in REVISION_FILES}
+                if staff_edit
+                else values,
+            )
+            staff_changes = {
+                column: (getattr(locked, attribute), values[column])
+                for column, attribute in METADATA_COLUMNS.items()
+                if staff_edit and column in values and values[column] != getattr(locked, attribute)
+            }
             await charts_db.update_chart(connection, chart.id, values)
             if gameplay_changed:
                 await leaderboards_db.delete_chart_records(connection, chart.id)
+            if revision_changes:
+                await reviews_db.add_revision(connection, chart.id, revision_changes)
+            if staff_changes:
+                await staff_log.record(
+                    context,
+                    connection,
+                    principal,
+                    "edit_metadata",
+                    "chart",
+                    chart.id,
+                    json.dumps(
+                        {column: old for column, (old, _) in staff_changes.items()}, default=str
+                    ),
+                    json.dumps(
+                        {column: new for column, (_, new) in staff_changes.items()}, default=str
+                    ),
+                )
+                await notify.send(
+                    connection,
+                    principal.sonolus_id,
+                    locked.author,
+                    "chart_metadata",
+                    {
+                        "chart": values.get("title", locked.title),
+                        "chart_id": chart.id,
+                        "fields": [METADATA_COLUMNS[column] for column in staff_changes],
+                    },
+                )
     except BaseException:
         await release_cooldown(context, editor_id, cooldown)
         if uploaded:
@@ -940,13 +1268,13 @@ async def delete_chart(
         chart_id: Chart id.
         context: App context.
         principal: The caller.
-        instant: Purge immediately; admin key only.
+        instant: Purge immediately, skipping the grace period; needs chart.hard_delete.
 
     Returns:
         Response: Empty response.
     """
-    if instant and not principal.is_admin_key:
-        raise forbidden("error.auth.admin_key_required")
+    if instant:
+        principal.require_permission("chart.hard_delete")
     async with context.database.connection() as connection:
         access = await load_chart(connection, principal, chart_id)
         if not access.is_owner:
@@ -966,6 +1294,14 @@ async def delete_chart(
                 json.dumps({"title": access.chart.title, "owner": access.chart.author}),
                 None,
             )
+            if not access.is_owner:
+                await notify.send(
+                    connection,
+                    principal.sonolus_id,
+                    access.chart.author,
+                    "chart_deleted",
+                    {"chart": access.chart.title},
+                )
         return Response(status_code=204)
     async with context.database.transaction() as connection:
         deleted_at = await charts_db.soft_delete(connection, chart_id)
@@ -979,6 +1315,13 @@ async def delete_chart(
                 chart_id,
                 None,
                 "soft_deleted",
+            )
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "chart_deleted",
+                {"chart": access.chart.title, "chart_id": chart_id},
             )
     return Response(status_code=204)
 
@@ -1063,24 +1406,39 @@ def require_public_length(context: AppContext, seconds: float) -> None:
         raise conflict("error.chart.too_short", seconds=round(seconds, 2), min_seconds=minimum)
 
 
+def require_publishable(context: AppContext, state: charts_db.PublishState) -> None:
+    """Recheck, under the row lock, the rules a concurrent edit could break before publishing.
+
+    Args:
+        context: App context.
+        state: The chart's locked publish state.
+    """
+    require_public_length(context, state.chart_seconds)
+    if state.difficulty is None:
+        raise conflict("error.chart.difficulty_required")
+
+
 async def _check_public_rules(
     context: AppContext,
     principal: Principal,
     access: ChartAccess,
     force: bool,
 ) -> bool:
-    """Require a long enough chart and a preview before a chart goes or is scheduled public.
+    """Require a long enough chart, a difficulty and a preview before a chart goes or is scheduled public.
 
     Args:
         context: App context.
         principal: The caller.
         access: Chart access.
-        force: Whether the caller asked to skip the preview rule; the length rule can't be skipped.
+        force: Whether the caller asked to skip the preview rule; the length and difficulty rules
+            can't be skipped.
 
     Returns:
         bool: Whether a missing preview was skipped by force.
     """
     require_public_length(context, access.chart.chart_seconds)
+    if access.chart.difficulty is None:
+        raise conflict("error.chart.difficulty_required")
     if access.chart.preview_file_hash is not None:
         return False
     if not force:
@@ -1112,16 +1470,25 @@ async def set_visibility(
         raise not_found("error.chart.not_found")
     reschedule = "publish_at" in body.model_fields_set and body.status != "PUBLIC"
     publish_at = as_utc(body.publish_at) if reschedule and body.publish_at else None
+    sets_notice = "notice" in body.model_fields_set
+    notice = body.notice.strip() if body.notice and body.notice.strip() else None
+    if sets_notice:
+        principal.require_permission("chart.visibility")
+        if body.status == "PUBLIC":
+            raise bad_request("error.chart.notice_not_public")
+        check_text(context, {"notice": notice}, None)
     forced = (
         (body.status == "PUBLIC" and access.chart.status != "PUBLIC") or publish_at is not None
     ) and await _check_public_rules(context, principal, access, body.force)
     schedule: tuple[datetime | None, datetime | None] | None = None
+    # writing a notice always takes staff power, even for a collaborator who can change visibility
+    by_staff = forced or sets_notice or _acting_as_staff(access)
     async with context.database.transaction() as connection:
         state = await charts_db.lock_publish_state(connection, chart_id)
         if state is None:
             raise not_found("error.chart.not_found")
         if (body.status == "PUBLIC" and state.status != "PUBLIC") or publish_at is not None:
-            require_public_length(context, state.chart_seconds)
+            require_publishable(context, state)
         change = await charts_db.set_status(connection, chart_id, body.status)
         if change is None:
             raise not_found("error.chart.not_found")
@@ -1131,7 +1498,7 @@ async def set_visibility(
             _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
             if previous != publish_at:
                 schedule = (previous, publish_at)
-        if forced or _acting_as_staff(access):
+        if by_staff:
             if change.previous_status != change.status:
                 await staff_log.record(
                     context,
@@ -1154,6 +1521,60 @@ async def set_visibility(
                     schedule[0].isoformat() if schedule[0] else None,
                     schedule[1].isoformat() if schedule[1] else None,
                 )
+        notice_changed = False
+        if sets_notice:
+            previous_notice = await charts_db.set_notice(connection, chart_id, notice)
+            notice_changed = previous_notice != notice
+            if notice_changed:
+                await staff_log.record(
+                    context,
+                    connection,
+                    principal,
+                    "notice",
+                    "chart",
+                    chart_id,
+                    previous_notice,
+                    notice,
+                )
+        if change.previous_status != change.status or notice_changed:
+            await visibility_changes_db.record_status_change(
+                connection,
+                chart_id,
+                change.previous_status,
+                change.status,
+                principal.sonolus_id,
+                principal.is_admin_key,
+                by_staff,
+                notice if sets_notice else None,
+            )
+        if (
+            by_staff
+            and change.status != "PUBLIC"
+            and (change.previous_status != change.status or notice_changed)
+        ):
+            current_notice = notice if sets_notice else state.notice
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "chart_visibility",
+                {
+                    "chart": access.chart.title,
+                    "chart_id": chart_id,
+                    "status": change.status,
+                    **({"notice": current_notice} if current_notice else {}),
+                },
+            )
+        if schedule is not None:
+            await visibility_changes_db.record_schedule_change(
+                connection,
+                chart_id,
+                schedule[0],
+                schedule[1],
+                principal.sonolus_id,
+                principal.is_admin_key,
+                by_staff,
+            )
     chart_summary = present.discord_chart(access.chart, context.storage)
     actor = staff_log.actor_label(principal)
     if change.previous_status != change.status:
@@ -1247,8 +1668,18 @@ async def set_schedule(
             raise not_found("error.chart.not_found")
         if state.status == "PUBLIC":
             raise bad_request("error.chart.already_public")
-        require_public_length(context, state.chart_seconds)
+        require_publishable(context, state)
         _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
+        if previous != publish_at:
+            await visibility_changes_db.record_schedule_change(
+                connection,
+                chart_id,
+                previous,
+                publish_at,
+                principal.sonolus_id,
+                principal.is_admin_key,
+                forced or _acting_as_staff(access),
+            )
         if forced or _acting_as_staff(access):
             await staff_log.record(
                 context,
@@ -1289,6 +1720,16 @@ async def cancel_schedule(
         raise not_found("error.chart.not_scheduled")
     async with context.database.transaction() as connection:
         _, previous = await charts_db.set_scheduled_publish(connection, chart_id, None)
+        if previous is not None:
+            await visibility_changes_db.record_schedule_change(
+                connection,
+                chart_id,
+                previous,
+                None,
+                principal.sonolus_id,
+                principal.is_admin_key,
+                _acting_as_staff(access),
+            )
         if _acting_as_staff(access):
             await staff_log.record(
                 context,
@@ -1308,85 +1749,58 @@ async def cancel_schedule(
     return Response(status_code=204)
 
 
-@router.put("/{chart_id}/staff-pick", status_code=204)
-async def set_staff_pick(
+@router.put("/{chart_id}/tier", status_code=204)
+async def set_chart_tier(
     chart_id: str,
-    body: StaffPickBody,
+    body: TierBody,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
 ) -> Response:
-    """Staff pick or unpick a chart.
+    """Set a chart's staff tier; a Spotlight Chart only leaves Spotlight through removal nominations.
 
     Args:
         chart_id: Chart id.
-        body: New flag.
+        body: New tier.
         context: App context.
         principal: The caller.
 
     Returns:
         Response: Empty response.
     """
-    principal.require_permission("chart.staff_pick")
+    principal.require_permission("chart.tier")
+    if body.tier >= charts_db.SPOTLIGHT_TIER:
+        principal.require_permission("chart.force_spotlight")
     async with context.database.transaction() as connection:
         access = await load_chart(connection, principal, chart_id)
         await require_outranks_owner(connection, access)
-        previous = await charts_db.set_staff_pick(connection, chart_id, body.value)
+        previous = await charts_db.lock_chart_tier(connection, chart_id)
         if previous is None:
             raise not_found("error.chart.not_found")
+        if previous >= charts_db.SPOTLIGHT_TIER > body.tier:
+            raise conflict("error.chart.spotlight_locked")
+        await charts_db.set_chart_tier(connection, chart_id, body.tier)
         await staff_log.record(
             context,
             connection,
             principal,
-            "staff_pick",
+            "chart_tier",
             "chart",
             chart_id,
             str(previous),
-            str(body.value),
+            str(body.tier),
         )
-    if body.value and not previous:
+        if body.tier >= 1 and previous == 0:
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                access.chart.author,
+                "staff_pick",
+                {"chart": access.chart.title, "chart_id": chart_id},
+            )
+    if body.tier >= charts_db.SPOTLIGHT_TIER > previous:
+        context.discord.spotlight(present.discord_chart(access.chart, context.storage))
+    elif body.tier >= 1 and previous == 0:
         context.discord.staff_pick(present.discord_chart(access.chart, context.storage))
-    return Response(status_code=204)
-
-
-@router.put("/{chart_id}/rating", status_code=204)
-async def set_rating(
-    chart_id: str,
-    body: RatingBody,
-    context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
-) -> Response:
-    """Change a chart's rating as staff.
-
-    Args:
-        chart_id: Chart id.
-        body: New rating.
-        context: App context.
-        principal: The caller.
-
-    Returns:
-        Response: Empty response.
-    """
-    principal.require_permission("chart.rerate")
-    try:
-        check_rating(context, body.rating)
-    except InvalidOperation:
-        raise bad_request("error.chart.rating_out_of_range") from None
-    async with context.database.transaction() as connection:
-        access = await load_chart(connection, principal, chart_id, allow_hidden=True)
-        await require_outranks_owner(connection, access)
-        previous = await charts_db.set_rating(connection, chart_id, body.rating)
-        if previous is None:
-            raise not_found("error.chart.not_found")
-        await staff_log.record(
-            context,
-            connection,
-            principal,
-            "constant_rerate",
-            "chart",
-            chart_id,
-            str(previous),
-            str(body.rating),
-        )
     return Response(status_code=204)
 
 
@@ -1472,3 +1886,143 @@ async def get_trends(
         likes = await charts_db.like_trend(connection, chart_id)
         comments = await charts_db.comment_trend(connection, chart_id)
     return schemas.Trends(likes=scale_trend(likes), comments=scale_trend(comments))
+
+
+async def load_reviewable(
+    connection: Connection, principal: Principal, chart_id: str
+) -> ChartAccess:
+    """Load a chart a reviewer acts on, refusing charts that can't be reviewed.
+
+    Args:
+        connection: Database connection.
+        principal: The reviewer.
+        chart_id: Chart id.
+
+    Returns:
+        ChartAccess: The chart access.
+    """
+    principal.require_permission("chart.review")
+    access = await load_chart(connection, principal, chart_id)
+    if access.chart.deleted_at is not None or access.chart.status != "PUBLIC":
+        raise conflict("error.chart.not_public")
+    return access
+
+
+@router.put("/{chart_id}/review", status_code=204)
+async def review_chart(
+    chart_id: str,
+    body: ReviewBody,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
+) -> Response:
+    """Review a public chart's current revision, or replace the caller's note on it.
+
+    Args:
+        chart_id: Chart id.
+        body: The review.
+        context: App context.
+        principal: The reviewer.
+
+    Returns:
+        Response: Empty response.
+    """
+    reviewer = principal.require_account()
+    note = body.note.strip() if body.note and body.note.strip() else None
+    check_text(context, {"review_note": note}, None)
+    async with context.database.transaction() as connection:
+        access = await load_reviewable(connection, principal, chart_id)
+        if access.is_owner or await collaborators_db.get_collaborator(
+            connection, chart_id, reviewer.sonolus_id
+        ):
+            raise forbidden("error.chart.own_review")
+        saved = await reviews_db.save_review(connection, chart_id, reviewer.sonolus_id, note)
+        reviews = await reviews_db.count_reviews(connection, chart_id, saved.revision)
+        await staff_actions_db.log_action(
+            connection,
+            reviewer.sonolus_id,
+            False,
+            "review",
+            "chart",
+            chart_id,
+            None,
+            json.dumps({"revision": saved.revision, "note": note}),
+        )
+    context.discord.chart_review(
+        present.discord_chart(access.chart, context.storage),
+        staff_log.actor_label(principal),
+        "added" if saved.added else "updated",
+        note,
+        saved.revision,
+        reviews,
+    )
+    return Response(status_code=204)
+
+
+@router.delete("/{chart_id}/review", status_code=204)
+async def unreview_chart(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
+) -> Response:
+    """Remove the caller's review of a chart's current revision.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The reviewer.
+
+    Returns:
+        Response: Empty response.
+    """
+    reviewer = principal.require_account()
+    principal.require_permission("chart.review")
+    async with context.database.transaction() as connection:
+        access = await load_chart(connection, principal, chart_id)
+        revision = await reviews_db.delete_review(connection, chart_id, reviewer.sonolus_id)
+        if revision is None:
+            raise not_found("error.review.not_found")
+        reviews = await reviews_db.count_reviews(connection, chart_id, revision)
+        await staff_actions_db.log_action(
+            connection,
+            reviewer.sonolus_id,
+            False,
+            "unreview",
+            "chart",
+            chart_id,
+            None,
+            json.dumps({"revision": revision}),
+        )
+    context.discord.chart_review(
+        present.discord_chart(access.chart, context.storage),
+        staff_log.actor_label(principal),
+        "removed",
+        None,
+        revision,
+        reviews,
+    )
+    return Response(status_code=204)
+
+
+@router.get("/{chart_id}/revisions", response_model=list[schemas.ChartRevision])
+async def chart_revisions(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False))],
+) -> list[schemas.ChartRevision]:
+    """List a chart's revisions, newest first, each with what changed, its reviews and visibility changes.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        list[schemas.ChartRevision]: The revisions.
+    """
+    principal.require_permission("chart.review")
+    async with context.database.connection() as connection:
+        await load_chart(connection, principal, chart_id)
+        revisions = await reviews_db.list_revisions(connection, chart_id)
+        reviews = await reviews_db.list_reviews(connection, chart_id)
+        changes = await visibility_changes_db.list_changes(connection, chart_id)
+    return present.chart_revisions(revisions, reviews, changes)

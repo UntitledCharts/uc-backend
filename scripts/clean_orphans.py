@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import sys
 import time
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from typing import Any
 from app.database import charts as charts_db
 from app.database.core import Database
 from app import public_assets
-from app.services import og_cache
+from app.services import og_cache, resource_files
 from app.services.storage import DELETE_BATCH_SIZE, Storage
 from app.settings import Config
 from scripts._common import (
@@ -52,9 +53,12 @@ class References:
         keys: Every object key a row references.
         charts: Owner and chart id pairs of existing chart rows.
         accounts: Ids of existing accounts.
+        official_resources: Kind and name pairs of existing official resources.
+        resource_ids: Ids of existing account resources.
         chart_count: Chart rows scanned.
         record_count: Leaderboard rows scanned.
         account_count: Account rows scanned.
+        resource_count: Resource rows scanned.
         ownerless_charts: Chart rows without an owner, whose files can't be addressed.
         newest_write: Latest chart, record or account write, None for an empty database.
     """
@@ -62,9 +66,12 @@ class References:
     keys: set[str] = field(default_factory=set)
     charts: set[tuple[str, str]] = field(default_factory=set)
     accounts: set[str] = field(default_factory=set)
+    official_resources: set[tuple[str, str]] = field(default_factory=set)
+    resource_ids: set[str] = field(default_factory=set)
     chart_count: int = 0
     record_count: int = 0
     account_count: int = 0
+    resource_count: int = 0
     ownerless_charts: int = 0
     newest_write: datetime | None = None
 
@@ -178,7 +185,7 @@ async def scan_database(config: Config) -> References:
             async with database.connection() as connection:
                 return await connection.fetch(sql)
 
-        chart_rows, record_rows, account_rows, newest_rows = await asyncio.gather(
+        chart_rows, record_rows, account_rows, resource_rows, newest_rows = await asyncio.gather(
             query(f"SELECT author, id, {', '.join(charts_db.FILE_COLUMNS)} FROM charts"),
             query(
                 """
@@ -187,12 +194,14 @@ async def scan_database(config: Config) -> References:
                 """
             ),
             query("SELECT sonolus_id, profile_hash, banner_hash FROM accounts"),
+            query("SELECT id, kind, name, owner_id, files FROM resources"),
             query(
                 """
                 SELECT GREATEST(
                     (SELECT MAX(GREATEST(created_at, updated_at)) FROM charts),
                     (SELECT MAX(created_at) FROM leaderboards),
-                    (SELECT MAX(updated_at) FROM accounts)
+                    (SELECT MAX(updated_at) FROM accounts),
+                    (SELECT MAX(updated_at) FROM resources)
                 ) AS newest
                 """
             ),
@@ -204,6 +213,7 @@ async def scan_database(config: Config) -> References:
         chart_count=len(chart_rows),
         record_count=len(record_rows),
         account_count=len(account_rows),
+        resource_count=len(resource_rows),
         newest_write=newest_rows[0]["newest"],
     )
     for row in chart_rows:
@@ -228,6 +238,16 @@ async def scan_database(config: Config) -> References:
             if row[column]:
                 references.keys.add(f"{account_id}/{kind}/{row[column]}")
                 references.keys.add(f"{account_id}/{kind}/{row[column]}_webp")
+    for row in resource_rows:
+        if row["owner_id"] is None:
+            references.official_resources.add((row["kind"], row["name"]))
+        else:
+            references.resource_ids.add(str(row["id"]))
+        prefix = resource_files.resource_prefix(
+            row["kind"], row["name"], row["owner_id"], row["id"]
+        )
+        files = json.loads(row["files"]) if isinstance(row["files"], str) else row["files"]
+        references.keys.update(prefix + digest for digest in files.values())
     return references
 
 
@@ -287,6 +307,10 @@ def classify(key: str, references: References) -> tuple[str, bool]:
         return LINK_PREVIEW, True
     if key.startswith(public_assets.STORAGE_PREFIX):
         return PUBLIC_ASSET, True
+    if key.startswith(resource_files.OFFICIAL_PREFIX) and len(parts) == 5:
+        return "official resource file", (parts[2], parts[3]) in references.official_resources
+    if parts[0] == "resources" and len(parts) == 5:
+        return "resource file", parts[3] in references.resource_ids
     if len(parts) == 3 and parts[1] in ("profile", "banner"):
         return ("avatar" if parts[1] == "profile" else "banner"), parts[0] in references.accounts
     if len(parts) == 3:
@@ -333,7 +357,8 @@ def print_references(references: References) -> None:
     """
     print(
         f"  {references.chart_count} charts, {references.record_count} leaderboard records, "
-        f"{references.account_count} accounts -> {len(references.keys)} referenced keys"
+        f"{references.account_count} accounts, {references.resource_count} resources "
+        f"-> {len(references.keys)} referenced keys"
     )
     if references.ownerless_charts:
         print(f"  {references.ownerless_charts} chart row(s) have no owner and were ignored")

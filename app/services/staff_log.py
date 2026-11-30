@@ -1,7 +1,7 @@
 from app.auth.principal import Principal
 from app.context import AppContext
 from app.database import staff_actions as staff_actions_db
-from app.database.core import Connection
+from app.database.core import Connection, after_commit
 
 
 def actor_label(principal: Principal) -> str:
@@ -28,7 +28,7 @@ async def record(
     previous_value: str | None,
     new_value: str | None,
 ) -> None:
-    """Log a staff action and announce it on Discord.
+    """Log a staff action and announce it on Discord once its transaction commits.
 
     Args:
         context: App context.
@@ -50,11 +50,9 @@ async def record(
         previous_value,
         new_value,
     )
-    context.discord.staff_action(
-        actor_label(principal),
-        action,
-        target_type,
-        target_id,
-        previous_value,
-        new_value,
+    label = actor_label(principal)
+    after_commit(
+        lambda: context.discord.staff_action(
+            label, action, target_type, target_id, previous_value, new_value
+        )
     )
