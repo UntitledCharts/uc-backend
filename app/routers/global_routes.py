@@ -319,19 +319,13 @@ async def get_limits(
     sizes = constants.files.max_sizes
     text = dict(constants.text.max_lengths)
     text["tags_count"] = constants.text.max_tags
+    files = {
+        key: sizes[key]
+        for key in ("jacket", "chart", "audio", "preview", "background", "avatar", "banner")
+    }
+    files["resource"] = constants.resources.max_file_size
     return schemas.Limits(
-        files={
-            key: sizes[key]
-            for key in (
-                "jacket",
-                "chart",
-                "audio",
-                "preview",
-                "background",
-                "avatar",
-                "banner",
-            )
-        },
+        files=files,
         text=text,
         rating={
             "min": constants.rating.min,
