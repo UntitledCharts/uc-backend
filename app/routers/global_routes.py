@@ -124,7 +124,12 @@ async def account_records(
         if await accounts_db.get_account(connection, account_id) is None:
             raise not_found("error.account.not_found")
         rows, total = await leaderboards_db.list_account_records(
-            connection, account_id, page, limit
+            connection,
+            account_id,
+            page,
+            limit,
+            principal.sonolus_id,
+            principal.has_permission("chart.view_hidden"),
         )
     return schemas.Page[schemas.GlobalRecord](
         items=await _global_records(context, principal, rows),
