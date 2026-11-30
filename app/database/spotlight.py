@@ -175,27 +175,36 @@ async def nominated_by(
 
 
 async def list_nominated_charts(
-    connection: Connection, removal: bool, page: int, page_size: int
+    connection: Connection,
+    removal: bool,
+    page: int,
+    page_size: int,
+    viewer_id: str | None,
+    see_hidden: bool,
 ) -> tuple[list[NominatedChartRow], int]:
-    """List charts waiting for enough nominations, most nominated first.
+    """List charts waiting for enough nominations that the viewer may see, most nominated first.
 
     Nominations wait on public charts that aren't Spotlight Charts yet, removal nominations on
-    Spotlight Charts.
+    Spotlight Charts. Visibility follows chart_access.listable, before the page and the count.
 
     Args:
         connection: Database connection.
         removal: Whether to list removal nominations.
         page: Zero-based page.
         page_size: Charts per page.
+        viewer_id: The viewer, whose own charts always count.
+        see_hidden: Whether the viewer sees private charts and deleted owners' charts too.
 
     Returns:
         tuple[list[NominatedChartRow], int]: The page and the total count.
     """
     pending = """
-        FROM spotlight_nominations n JOIN charts c ON c.id = n.chart_id
+        FROM spotlight_nominations n
+        JOIN charts c ON c.id = n.chart_id
+        JOIN accounts a ON a.sonolus_id = c.author
         WHERE n.removal = $1 AND c.deleted_at IS NULL AND (
             CASE WHEN $1 THEN c.chart_tier = 2 ELSE c.chart_tier < 2 AND c.status = 'PUBLIC' END
-        )
+        ) AND ($2 OR c.author = $3 OR (c.status <> 'PRIVATE' AND a.deleted_at IS NULL))
     """
     rows = await fetch_all(
         connection,
@@ -205,11 +214,19 @@ async def list_nominated_charts(
         {pending}
         GROUP BY n.chart_id
         ORDER BY count(*) DESC, max(n.created_at) DESC, n.chart_id
-        LIMIT $2 OFFSET $3
+        LIMIT $4 OFFSET $5
         """,
         removal,
+        see_hidden,
+        viewer_id,
         page_size,
         page * page_size,
     )
-    total = await fetch_value(connection, f"SELECT count(DISTINCT n.chart_id) {pending}", removal)
+    total = await fetch_value(
+        connection,
+        f"SELECT count(DISTINCT n.chart_id) {pending}",
+        removal,
+        see_hidden,
+        viewer_id,
+    )
     return rows, int(total)

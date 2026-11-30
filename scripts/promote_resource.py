@@ -75,6 +75,7 @@ async def promote(
     # the folder only appears once it's official, a failed run leaves nothing behind to retry around
     folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{row.name}-", dir=folder.parent))
+    promoted = False
     try:
         for slot in SLOTS[kind]:
             if slot.name in files:
@@ -92,9 +93,17 @@ async def promote(
         target = resource_files.resource_prefix(kind, row.name, None, None)
         await resource_files.store(storage, target, kind, files)
         await resources_db.make_official(connection, row.id, author or None, settings)
-        staging.rename(folder)
+        promoted = True
+        try:
+            staging.rename(folder)
+        except OSError as error:
+            # it's official already, so the finished export is kept for moving by hand
+            raise SystemExit(
+                f"{kind} {row.name} is official, but moving {staging} to {folder} failed ({error}): "
+                "move it there yourself and commit it"
+            ) from error
     finally:
-        if staging.exists():
+        if not promoted and staging.exists():
             shutil.rmtree(staging)
     await storage.discard_prefix(source)
     print("Done.")

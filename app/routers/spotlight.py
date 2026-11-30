@@ -295,7 +295,14 @@ async def spotlight_queue(
     needed = context.constants.charts.spotlight_nominations
     viewer = principal.sonolus_id
     async with context.database.connection() as connection:
-        rows, total = await spotlight_db.list_nominated_charts(connection, removal, page, page_size)
+        rows, total = await spotlight_db.list_nominated_charts(
+            connection,
+            removal,
+            page,
+            page_size,
+            viewer,
+            principal.has_permission("chart.view_hidden"),
+        )
         ids = [row.chart_id for row in rows]
         charts = await charts_db.get_charts(connection, ids)
         mine = (

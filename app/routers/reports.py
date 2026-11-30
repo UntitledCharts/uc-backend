@@ -10,7 +10,7 @@ from app.database import comments as comments_db
 from app.database import leaderboards as leaderboards_db
 from app.database import reports as reports_db
 from app.database import resources as resources_db
-from app.database.core import Connection
+from app.database.core import Connection, after_commit
 from app.errors import bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
 from app.resource_kinds import ResourceKind
@@ -124,12 +124,10 @@ async def _report(
             "report_sent",
             {"target": target, "chart": access.chart.title, "chart_id": access.chart.id},
         )
-        context.discord.report(
-            present.discord_chart(access.chart, context.storage),
-            target_label,
-            body.reason,
-            explanation,
-            staff_log.actor_label(principal),
+        chart = present.discord_chart(access.chart, context.storage)
+        actor = staff_log.actor_label(principal)
+        after_commit(
+            lambda: context.discord.report(chart, target_label, body.reason, explanation, actor)
         )
 
 
