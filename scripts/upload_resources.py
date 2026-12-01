@@ -8,8 +8,16 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.database import resources as resources_db
+from app.database.core import transaction
 from app.errors import ApiError
-from app.resource_kinds import SLOTS, ResourceKind, check_file, engine_references, parse_settings
+from app.resource_kinds import (
+    BUILTIN_BACKGROUND,
+    SLOTS,
+    ResourceKind,
+    check_file,
+    engine_references,
+    parse_settings,
+)
 from app.services import resource_files
 from app.services.storage import Storage
 from app.settings import Constants
@@ -24,7 +32,15 @@ from scripts._common import (
 ROOT = Path(__file__).resolve().parent.parent / "resources"
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # engines point at the other kinds, so those are read and uploaded first
-ORDER: tuple[ResourceKind, ...] = ("skin", "particle", "effect", "engine")
+ORDER: tuple[ResourceKind, ...] = ("skin", "particle", "effect", "background", "engine")
+ENGINE_DASHBOARD_SETTINGS = {
+    "skin",
+    "skin_locales",
+    "effect",
+    "particle",
+    "background",
+    "is_default",
+}
 
 
 class Manifest(BaseModel):
@@ -93,9 +109,12 @@ def read_folder(kind: ResourceKind, folder: Path, constants: Constants) -> Local
     """
     if not NAME.match(folder.name):
         raise _fail(folder, "names may only use letters, numbers, - and _ (64 at most)")
+    if kind == "background" and folder.name in {BUILTIN_BACKGROUND, "configured"}:
+        raise _fail(folder, "this name is reserved for the built-in background")
     try:
         manifest = Manifest.model_validate_json((folder / "resource.json").read_bytes())
         manifest.settings = parse_settings(kind, manifest.settings)
+        manifest.settings.pop("is_default", None)
     except FileNotFoundError:
         raise _fail(folder, "resource.json is missing") from None
     except ValidationError as error:
@@ -170,6 +189,18 @@ def read_repo(constants: Constants) -> list[LocalResource]:
     return found
 
 
+def engine_settings(item: LocalResource, row: resources_db.ResourceRow) -> dict[str, Any]:
+    """Read operational engine settings from the manifest and keep dashboard defaults."""
+    return {
+        **{
+            key: value
+            for key, value in item.manifest.settings.items()
+            if key not in ENGINE_DASHBOARD_SETTINGS
+        },
+        **{key: value for key, value in row.settings.items() if key in ENGINE_DASHBOARD_SETTINGS},
+    }
+
+
 def describe(item: LocalResource, row: resources_db.ResourceRow | None, version: int) -> list[str]:
     """List what uploading a resource would change.
 
@@ -187,17 +218,10 @@ def describe(item: LocalResource, row: resources_db.ResourceRow | None, version:
         f"file {name}" for name, digest in item.hashes.items() if row.files.get(name) != digest
     ]
     changes += [f"file {name} removed" for name in row.files if name not in item.hashes]
-    manifest = item.manifest
-    for field, value in (
-        ("title", manifest.title),
-        ("subtitle", manifest.subtitle),
-        ("author", manifest.author),
-        ("description", manifest.description),
-        ("settings", manifest.settings),
-        ("version", version),
-    ):
-        if getattr(row, field) != value:
-            changes.append(field)
+    if row.version != version:
+        changes.append("version")
+    if item.kind == "engine" and row.settings != engine_settings(item, row):
+        changes.append("engine settings")
     return changes
 
 
@@ -217,8 +241,9 @@ async def run(args: argparse.Namespace) -> None:
         await storage.open()
     try:
         skipped: set[tuple[str, str]] = set()
+        synced: set[tuple[str, str]] = set()
         for item in found:
-            row = await resources_db.get_resource(connection, item.kind, item.name)
+            row = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
             label = f"{item.kind} {item.name}"
             if row is not None and not row.official:
                 skipped.add((item.kind, item.name))
@@ -231,62 +256,119 @@ async def run(args: argparse.Namespace) -> None:
                     for kind, name in engine_references(item.manifest.settings)
                     if (kind, name) in skipped
                 ]
-                if item.kind == "engine"
+                if item.kind == "engine" and row is None
                 else []
             )
             if missing:
                 skipped.add((item.kind, item.name))
                 print(f"{label}: uses skipped {', '.join(missing)}, skipped")
                 continue
+            canonical = row.name if row else item.name
+            if (item.kind, canonical) in synced:
+                skipped.add((item.kind, item.name))
+                print(f"{label}: another folder already supplies {canonical!r}, skipped")
+                continue
+            synced.add((item.kind, canonical))
+            if canonical != item.name:
+                label += f" (now {canonical})"
             changes = describe(item, row, versions[item.kind])
             print(f"{label}: {', '.join(changes) if changes else 'up to date'}")
             if not args.apply or not changes:
                 continue
-            prefix = resource_files.resource_prefix(item.kind, item.name, None, None)
-            async with resources_db.holding_files(connection, item.kind, item.name):
-                row = await resources_db.get_resource(connection, item.kind, item.name)
-                if row is not None and not row.official:
-                    skipped.add((item.kind, item.name))
-                    print(f"{label}: an account's resource took this name meanwhile, skipped")
-                    continue
-                before = row.files if row else {}
-                await resource_files.store(
-                    storage,
-                    prefix,
-                    item.kind,
-                    {
-                        name: data
-                        for name, data in item.files.items()
-                        if before.get(name) != item.hashes[name]
-                    },
-                )
-                manifest = item.manifest
-                await resources_db.put_official(
-                    connection,
-                    item.kind,
-                    item.name,
-                    manifest.author,
-                    versions[item.kind],
-                    manifest.title,
-                    manifest.subtitle,
-                    manifest.description,
-                    item.hashes,
-                    manifest.settings,
-                )
+            async with resources_db.holding_files(connection, item.kind, canonical):
+                async with transaction(connection):
+                    await resources_db.lock_catalog(connection)
+                    row = await resources_db.get_resource(
+                        connection, item.kind, item.name, aliases=True
+                    )
+                    if row is not None and (not row.official or row.name != canonical):
+                        skipped.add((item.kind, item.name))
+                        print(f"{label}: resource changed while uploading, retry after reviewing")
+                        continue
+                    manifest = item.manifest
+                    settings = manifest.settings
+                    if item.kind == "engine" and row is None:
+                        names = {}
+                        for kind, name in engine_references(settings):
+                            target = await resources_db.get_resource(
+                                connection, kind, name, aliases=True
+                            )
+                            if target and target.official and target.version == versions[kind]:
+                                names[kind, name] = target.name
+                        missing = [
+                            f"{kind} {name}"
+                            for kind, name in engine_references(settings)
+                            if (kind, name) not in names
+                        ]
+                        if missing:
+                            skipped.add((item.kind, item.name))
+                            print(f"{label}: missing {', '.join(missing)}, skipped")
+                            continue
+                        settings = {
+                            **settings,
+                            "skin_locales": {
+                                locale: names["skin", name]
+                                for locale, name in settings["skin_locales"].items()
+                            },
+                            **{
+                                kind: names[kind, settings[kind]]
+                                for kind in ("skin", "effect", "particle", "background")
+                                if (kind, settings[kind]) in names
+                            },
+                        }
+                    prefix = (
+                        resource_files.row_prefix(row)
+                        if row
+                        else resource_files.resource_prefix(item.kind, item.name, None, None)
+                    )
+                    before = row.files if row else {}
+                    await resource_files.store(
+                        storage,
+                        prefix,
+                        item.kind,
+                        {
+                            name: data
+                            for name, data in item.files.items()
+                            if before.get(name) != item.hashes[name]
+                        },
+                    )
+                    if row:
+                        if row.files != item.hashes or row.version != versions[item.kind]:
+                            await resources_db.update_files(
+                                connection, row.id, item.hashes, versions[item.kind]
+                            )
+                        if item.kind == "engine":
+                            settings = engine_settings(item, row)
+                            if settings != row.settings:
+                                await resources_db.update_metadata(
+                                    connection, row.id, {"settings": settings}
+                                )
+                    else:
+                        await resources_db.put_official(
+                            connection,
+                            item.kind,
+                            item.name,
+                            manifest.author,
+                            versions[item.kind],
+                            manifest.title,
+                            manifest.subtitle,
+                            manifest.description,
+                            item.hashes,
+                            settings,
+                        )
                 await resource_files.discard_replaced(storage, prefix, before, item.hashes)
-        local = {(item.kind, item.name) for item in found}
         records = await connection.fetch(
             "SELECT kind, name FROM resources WHERE official ORDER BY kind, name"
         )
         for record in records:
-            if (record["kind"], record["name"]) not in local:
+            if (record["kind"], record["name"]) not in synced:
                 print(
                     f"{record['kind']} {record['name']}: official but not in resources/, left alone"
                 )
         if not args.apply:
             print("Dry run: nothing uploaded. Run again with --apply.")
         if skipped:
-            raise SystemExit(f"{len(skipped)} resource(s) skipped, rename their folders")
+            raise SystemExit(f"{len(skipped)} resource(s) skipped, see the reasons above")
     finally:
         await connection.close()
         if args.apply:
@@ -297,8 +379,8 @@ def main() -> None:
     """Parse the command line and upload the official resources."""
     parser = argparse.ArgumentParser(
         description=(
-            "Upload resources/<kind>/<name>/ as official engines, skins, particles and effects. "
-            "Existing official resources get the repo's files and metadata back. Dry run by default."
+            "Upload resources/<kind>/<name>/ as official resources. "
+            "Update their files and operational engine settings. Dry run by default."
         )
     )
     add_config_argument(parser)

@@ -50,7 +50,7 @@ def row_prefix(row: ResourceRow) -> str:
     Returns:
         str: The prefix.
     """
-    return resource_prefix(row.kind, row.name, row.owner_id, row.id)
+    return resource_prefix(row.kind, row.storage_name or row.name, row.owner_id, row.id)
 
 
 def sha1_hex(data: bytes) -> str:

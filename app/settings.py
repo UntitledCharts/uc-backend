@@ -371,6 +371,7 @@ class ResourceVersions(_Section):
     skin: int = Field(ge=1)
     particle: int = Field(ge=1)
     effect: int = Field(ge=1)
+    background: int = Field(default=2, ge=1)
 
 
 class ResourceConstants(_Section):

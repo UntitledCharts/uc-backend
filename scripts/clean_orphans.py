@@ -194,7 +194,9 @@ async def scan_database(config: Config) -> References:
                 """
             ),
             query("SELECT sonolus_id, profile_hash, banner_hash FROM accounts"),
-            query("SELECT id, kind, name, owner_id, files FROM resources"),
+            query(
+                "SELECT id, kind, COALESCE(storage_name, name) AS storage_name, owner_id, files FROM resources"
+            ),
             query(
                 """
                 SELECT GREATEST(
@@ -240,11 +242,11 @@ async def scan_database(config: Config) -> References:
                 references.keys.add(f"{account_id}/{kind}/{row[column]}_webp")
     for row in resource_rows:
         if row["owner_id"] is None:
-            references.official_resources.add((row["kind"], row["name"]))
+            references.official_resources.add((row["kind"], row["storage_name"]))
         else:
             references.resource_ids.add(str(row["id"]))
         prefix = resource_files.resource_prefix(
-            row["kind"], row["name"], row["owner_id"], row["id"]
+            row["kind"], row["storage_name"], row["owner_id"], row["id"]
         )
         files = json.loads(row["files"]) if isinstance(row["files"], str) else row["files"]
         references.keys.update(prefix + digest for digest in files.values())

@@ -9,8 +9,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from app.errors import ApiError, bad_request
 from app.services.conversion import ConversionError, inflate_limited
 
-ResourceKind = Literal["engine", "skin", "particle", "effect"]
-RESOURCE_KINDS: tuple[ResourceKind, ...] = ("engine", "skin", "particle", "effect")
+ResourceKind = Literal["engine", "skin", "particle", "effect", "background"]
+RESOURCE_KINDS: tuple[ResourceKind, ...] = ("engine", "skin", "particle", "effect", "background")
+BUILTIN_BACKGROUND = "PLEASE-SELECT"
 # engines only come from the repo, as official resources
 USER_KINDS: frozenset[ResourceKind] = frozenset({"skin", "particle", "effect"})
 
@@ -56,6 +57,12 @@ SLOTS: dict[ResourceKind, tuple[FileSlot, ...]] = {
         FileSlot("configuration", "configuration", "EngineConfiguration", "gzip_json"),
         FileSlot("rom", "rom", "EngineRom", "any", required=False),
     ),
+    "background": (
+        THUMBNAIL,
+        DATA,
+        FileSlot("image", "image", "image.png", "png"),
+        FileSlot("configuration", "configuration", "configuration.json.gz", "gzip_json"),
+    ),
     "skin": (THUMBNAIL, DATA, TEXTURE),
     "particle": (THUMBNAIL, DATA, TEXTURE),
     "effect": (THUMBNAIL, DATA, FileSlot("audio", "audio", "audio", "zip")),
@@ -76,8 +83,9 @@ class EngineSettings(_Settings):
         skin_locales: Official skin name per locale code, when a locale wants another one.
         effect: Official effect name it uses.
         particle: Official particle name it uses.
-        background: Background name on the Sonolus server.
+        background: Official background or the built-in Sonolus background.
         sort_order: Position in engine lists, lower first, None for last.
+        is_default: Whether levels use this engine by default.
         can_be_ranked: Whether replays on it count for leaderboards.
         unrankable_options: Options that must stay at their default for a ranked replay.
         standard_rankable_options: Standard options that may change on a ranked replay.
@@ -90,6 +98,7 @@ class EngineSettings(_Settings):
     particle: str
     background: str
     sort_order: float | None = None
+    is_default: bool = False
     can_be_ranked: bool = False
     unrankable_options: list[str] = []
     standard_rankable_options: list[str] = []
@@ -129,6 +138,7 @@ SETTINGS: dict[ResourceKind, type[_Settings]] = {
     "skin": SkinSettings,
     "particle": ParticleSettings,
     "effect": EffectSettings,
+    "background": _Settings,
 }
 
 
@@ -170,11 +180,14 @@ def engine_references(settings: dict[str, Any]) -> list[tuple[ResourceKind, str]
         list[tuple[ResourceKind, str]]: Kind and name of each, the per-locale skins included.
     """
     skins = {settings["skin"], *settings.get("skin_locales", {}).values()}
-    return [
+    references: list[tuple[ResourceKind, str]] = [
         *(("skin", name) for name in sorted(skins)),
         ("effect", settings["effect"]),
         ("particle", settings["particle"]),
     ]
+    if settings["background"] != BUILTIN_BACKGROUND:
+        references.append(("background", settings["background"]))
+    return references
 
 
 def check_file(slot: FileSlot, data: bytes, max_decompressed: int) -> None:
