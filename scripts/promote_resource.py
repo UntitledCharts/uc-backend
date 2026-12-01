@@ -55,10 +55,9 @@ async def promote(
     if folder.exists():
         raise SystemExit(f"{folder.relative_to(ROOT.parent)} already exists")
     author = args.author if args.author is not None else f"{row.owner_username}#{row.owner_handle}"
+    target = resource_files.resource_prefix(kind, str(row.id), None, None)
     print(f"{kind} {row.name} ({row.title!r}) from {row.owner_username}#{row.owner_handle}")
-    print(
-        f"  credited as {author!r}, files moved to {resource_files.resource_prefix(kind, row.name, None, None)}"
-    )
+    print(f"  credited as {author!r}, files moved to {target}")
     print(f"  written to {folder.relative_to(ROOT.parent)}, commit it so upload_resources keeps it")
     if not args.apply:
         print("Dry run: nothing changed. Run again with --apply.")
@@ -90,7 +89,6 @@ async def promote(
         (staging / "resource.json").write_text(
             json.dumps(manifest, indent=4, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        target = resource_files.resource_prefix(kind, row.name, None, None)
         await resource_files.store(storage, target, kind, files)
         await resources_db.make_official(connection, row.id, author or None, settings)
         promoted = True

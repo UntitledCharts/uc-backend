@@ -1,6 +1,6 @@
 import json
 from typing import Annotated, Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from pydantic import Field
@@ -65,7 +65,7 @@ class ResourceEdit(schemas.Schema):
         subtitle: New subtitle.
         description: New description.
         author: New free-text credit, blank clears it.
-        settings: New settings. Omit is_default to keep an engine’s default status.
+        settings: Setting keys to update. Omit is_default to keep an engine’s default status.
         tags: New Sonolus tags, replacing the existing list.
     """
 
@@ -227,6 +227,11 @@ def _require_manage(context: AppContext, principal: Principal, row: ResourceRow)
     return True
 
 
+def _check_identity(row: ResourceRow, expected_id: UUID | None) -> None:
+    if expected_id is not None and row.id != expected_id:
+        raise conflict("error.resource.changed")
+
+
 async def _check_references(
     connection: Connection, settings: dict[str, Any], versions: dict[str, int]
 ) -> None:
@@ -313,6 +318,18 @@ async def list_official(
     return [_present(context, row) for row in rows]
 
 
+@router.get("/official/manage", response_model=list[schemas.Resource])
+async def list_managed_official(
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+) -> list[schemas.Resource]:
+    """List all official resources for staff, including files due for a version upgrade."""
+    principal.require_permission("resources.official")
+    async with context.database.connection() as connection:
+        rows = await resources_db.list_official(connection)
+    return [_present(context, row) for row in rows]
+
+
 @router.post("/official/{kind}", response_model=schemas.Resource, status_code=201)
 async def create_official_resource(
     kind: ResourceKind,
@@ -353,6 +370,7 @@ async def create_official_resource(
     resource_id = uuid4()
     storage_name = str(resource_id)
     prefix = resource_files.resource_prefix(kind, storage_name, None, None)
+    commit_started = False
     try:
         hashes = await resource_files.store(context.storage, prefix, kind, files)
         async with context.database.transaction() as connection:
@@ -386,8 +404,11 @@ async def create_official_resource(
                 None,
                 title,
             )
+            commit_started = True
     except Exception:
-        await context.storage.discard_prefix(prefix)
+        # A commit or post-commit callback can fail after PostgreSQL has saved the row.
+        if not commit_started:
+            await context.storage.discard_prefix(prefix)
         raise
     return _present(context, row)
 
@@ -464,6 +485,7 @@ async def create_resource(
     )
     resource_id = uuid4()
     prefix = resource_files.resource_prefix(kind, body.name, owner.sonolus_id, resource_id)
+    commit_started = False
     try:
         hashes = await resource_files.store(context.storage, prefix, kind, files)
         async with context.database.transaction() as connection:
@@ -485,8 +507,10 @@ async def create_resource(
             ):
                 raise conflict("error.resource.name_taken", kind=kind, name=body.name)
             row = await _load(connection, kind, body.name)
+            commit_started = True
     except Exception:
-        await context.storage.discard_prefix(prefix)
+        if not commit_started:
+            await context.storage.discard_prefix(prefix)
         raise
     return _present(context, row)
 
@@ -498,6 +522,7 @@ async def edit_resource(
     body: ResourceEdit,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    expected_id: UUID | None = None,
 ) -> schemas.Resource:
     """Change a resource's texts, and an official one's author credit or settings.
 
@@ -507,6 +532,7 @@ async def edit_resource(
         body: The changes.
         context: App context.
         principal: The caller.
+        expected_id: Stable identity of the item shown to the caller.
 
     Returns:
         schemas.Resource: The resource after the change.
@@ -519,6 +545,7 @@ async def edit_resource(
         await resources_db.lock_catalog(connection)
         row = await _load(connection, kind, name, lock=True)
         staff = _require_manage(context, principal, row)
+        _check_identity(row, expected_id)
         if not row.official and (
             body.name is not None or body.author is not None or body.settings is not None
         ):
@@ -535,13 +562,11 @@ async def edit_resource(
         if body.tags is not None:
             changes["tags"] = _tags(context, body.tags)
         if body.settings is not None:
-            settings = parse_settings(kind, body.settings)
+            settings = parse_settings(kind, {**row.settings, **body.settings})
             if kind == "engine":
                 versions = _versions(context)
                 await _check_references(connection, settings, versions)
-                if "is_default" not in body.settings:
-                    settings["is_default"] = bool(row.settings.get("is_default"))
-                elif settings["is_default"] and not row.settings.get("is_default"):
+                if settings["is_default"] and not row.settings.get("is_default"):
                     if row.version != versions[kind]:
                         raise bad_request("error.resource.outdated_engine")
                     await resources_db.clear_other_defaults(connection, row.id)
@@ -591,6 +616,7 @@ async def replace_files(
     configuration: Files = None,
     rom: Files = None,
     image: Files = None,
+    expected_id: UUID | None = None,
 ) -> schemas.Resource:
     """Replace some of a resource's files, which also moves it to the current Sonolus version.
 
@@ -610,6 +636,7 @@ async def replace_files(
         configuration: Engine configuration.
         rom: Engine ROM.
         image: Background image PNG.
+        expected_id: Stable identity of the item shown to the caller.
 
     Returns:
         schemas.Resource: The resource after the change.
@@ -617,6 +644,7 @@ async def replace_files(
     async with context.database.connection() as connection:
         row = await _load(connection, kind, name)
     _require_manage(context, principal, row)
+    _check_identity(row, expected_id)
     uploads = {
         "thumbnail": thumbnail,
         "data": data_file,
@@ -668,6 +696,7 @@ async def delete_resource(
     name: str,
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    expected_id: UUID | None = None,
 ) -> Response:
     """Delete a non-engine resource and its files, unless an engine uses it.
 
@@ -676,6 +705,7 @@ async def delete_resource(
         name: Resource name.
         context: App context.
         principal: The caller.
+        expected_id: Stable identity of the item shown to the caller.
 
     Returns:
         Response: Empty response.
@@ -688,6 +718,7 @@ async def delete_resource(
             await resources_db.lock_catalog(connection)
             row = await _load(connection, kind, name, lock=True)
             staff = _require_manage(context, principal, row)
+            _check_identity(row, expected_id)
             if kind == "engine":
                 raise bad_request("error.resource.engine_managed_in_repo")
             engines = await resources_db.engines_using(connection, kind, name)

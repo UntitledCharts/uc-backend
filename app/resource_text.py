@@ -20,7 +20,12 @@ def pack_localized_text(text: str, field: str, limit: int) -> str:
         if any(len(value) > limit for value in translations.values()):
             raise bad_request("error.text.too_long", field=field, limit=limit)
         ordered = {"en": translations["en"], **translations}
-        return expression + json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+        packed = expression + json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+        try:
+            packed.encode("utf-8")
+        except UnicodeEncodeError:
+            raise bad_request("error.resource.invalid_localization", field=field) from None
+        return packed
 
     def parse(line: str) -> tuple[str, str] | None:
         rest = line

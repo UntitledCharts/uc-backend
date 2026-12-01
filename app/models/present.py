@@ -407,6 +407,7 @@ def resource(row: ResourceRow, storage: Storage, current_version: int) -> schema
         else None
     )
     return schemas.Resource(
+        id=row.id,
         kind=row.kind,
         name=row.name,
         official=row.official,

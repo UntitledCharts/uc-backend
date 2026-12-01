@@ -968,6 +968,7 @@ class Resource(Schema):
     """An engine, skin, particle or effect.
 
     Attributes:
+        id: Stable identifier, independent of name and file version.
         kind: engine, skin, particle or effect.
         name: Sonolus item name, unique within the kind.
         official: Whether it is staff-managed and has no account owner.
@@ -988,6 +989,7 @@ class Resource(Schema):
         is_own: Whether the caller owns it, only filled in on the details of one resource.
     """
 
+    id: UUID
     kind: str
     name: str
     official: bool

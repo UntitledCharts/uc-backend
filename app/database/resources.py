@@ -103,7 +103,11 @@ async def get_resource(
         connection,
         ResourceRow,
         f"SELECT {COLUMNS} {FROM} WHERE r.kind = $1 AND "
-        + ("(r.name = $2 OR $2 = ANY(r.aliases))" if aliases else "r.name = $2")
+        + (
+            "(r.name = $2 OR $2 = ANY(r.aliases)) ORDER BY (r.name = $2) DESC, r.name"
+            if aliases
+            else "r.name = $2"
+        )
         + (" FOR UPDATE OF r" if lock else ""),
         kind,
         name,
@@ -186,24 +190,28 @@ async def list_resources(
     return rows, int(total)
 
 
-async def list_official(connection: Connection, versions: dict[str, int]) -> list[ResourceRow]:
-    """List every current official resource, for the Sonolus server.
+async def list_official(
+    connection: Connection, versions: dict[str, int] | None = None
+) -> list[ResourceRow]:
+    """List official resources, limiting to current versions when supplied.
 
     Args:
         connection: Database connection.
-        versions: Current Sonolus version per kind.
+        versions: Current Sonolus version per kind, or None to include outdated resources.
 
     Returns:
         list[ResourceRow]: The resources by kind and title.
     """
+    condition = f"r.official AND {CURRENT}" if versions is not None else "r.official"
+    args = [json.dumps(versions)] if versions is not None else []
     return await fetch_all(
         connection,
         ResourceRow,
         f"""
-        SELECT {COLUMNS} {FROM} WHERE r.official AND {CURRENT}
+        SELECT {COLUMNS} {FROM} WHERE {condition}
         ORDER BY r.kind, lower(r.title), r.name
         """,
-        json.dumps(versions),
+        *args,
     )
 
 
@@ -488,63 +496,6 @@ async def official_names(
     return {record["name"] for record in records}
 
 
-async def put_official(
-    connection: Connection,
-    kind: ResourceKind,
-    name: str,
-    author: str | None,
-    version: int,
-    title: str,
-    subtitle: str,
-    description: str,
-    files: dict[str, str],
-    settings: dict[str, Any],
-) -> bool:
-    """Add or fully replace an official resource from the repo.
-
-    Args:
-        connection: Database connection.
-        kind: Resource kind.
-        name: Resource name.
-        author: Free-text credit.
-        version: Current Sonolus version of the kind.
-        title: Title.
-        subtitle: Subtitle.
-        description: Description.
-        files: SHA-1 of every file, keyed by item field.
-        settings: Kind-specific settings.
-
-    Returns:
-        bool: False when an account's resource already has the name.
-    """
-    value = await fetch_value(
-        connection,
-        """
-        INSERT INTO resources (
-            kind, name, official, owner_id, author, version, title, subtitle, description, files,
-            settings
-        )
-        VALUES ($1, $2, true, NULL, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
-        ON CONFLICT (kind, name) DO UPDATE SET
-            author = EXCLUDED.author, version = EXCLUDED.version, title = EXCLUDED.title,
-            subtitle = EXCLUDED.subtitle, description = EXCLUDED.description,
-            files = EXCLUDED.files, settings = EXCLUDED.settings, updated_at = CURRENT_TIMESTAMP
-        WHERE resources.official
-        RETURNING id
-        """,
-        kind,
-        name,
-        author,
-        version,
-        title,
-        subtitle,
-        description,
-        json.dumps(files),
-        json.dumps(settings),
-    )
-    return value is not None
-
-
 async def make_official(
     connection: Connection, resource_id: UUID, author: str | None, settings: dict[str, Any]
 ) -> None:
@@ -560,7 +511,7 @@ async def make_official(
         """
         UPDATE resources
         SET official = true, owner_id = NULL, author = $2, settings = $3::jsonb,
-            updated_at = CURRENT_TIMESTAMP
+            storage_name = id::text, updated_at = CURRENT_TIMESTAMP
         WHERE id = $1
         """,
         resource_id,

@@ -170,9 +170,6 @@ CREATE TABLE account_permissions (
 CREATE TABLE account_settings (
     sonolus_id text NOT NULL,
     settings jsonb DEFAULT '{}'::jsonb NOT NULL,
-    tags jsonb DEFAULT '[]'::jsonb NOT NULL,
-    aliases text[] DEFAULT '{}'::text[] NOT NULL,
-    storage_name text,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT account_settings_settings_check CHECK ((jsonb_typeof(settings) = 'object'::text))
 );
@@ -493,6 +490,9 @@ CREATE TABLE resources (
     description text DEFAULT ''::text NOT NULL,
     files jsonb NOT NULL,
     settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    tags jsonb DEFAULT '[]'::jsonb NOT NULL,
+    aliases text[] DEFAULT '{}'::text[] NOT NULL,
+    storage_name text,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT resources_author_check CHECK ((official OR (author IS NULL))),
