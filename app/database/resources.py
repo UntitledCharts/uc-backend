@@ -9,7 +9,7 @@ from pydantic import BaseModel, field_validator
 
 from app.database.charts import like_pattern
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
-from app.resource_kinds import ResourceKind
+from app.resource_kinds import ResourceKind, engine_references
 
 COLUMNS = """
     r.id, r.kind, r.name, r.official, r.owner_id, a.sonolus_username AS owner_username,
@@ -494,6 +494,17 @@ async def official_names(
         version,
     )
     return {record["name"] for record in records}
+
+
+async def unavailable_engine_references(
+    connection: Connection, settings: dict[str, Any], versions: dict[str, int]
+) -> list[tuple[ResourceKind, str]]:
+    """Find stored engine defaults unavailable in the current official catalog."""
+    missing = []
+    for kind, name in engine_references(settings):
+        if not await official_names(connection, kind, [name], versions[kind]):
+            missing.append((kind, name))
+    return missing
 
 
 async def make_official(

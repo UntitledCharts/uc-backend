@@ -545,7 +545,11 @@ def main() -> None:
         )
     )
     add_config_argument(parser)
-    parser.add_argument("--apply", action="store_true", help="delete the orphaned objects")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="delete the orphaned objects; pause API and CLI resource-file writers until it finishes",
+    )
     parser.add_argument(
         "--yes", action="store_true", help="with --apply, skip the confirmation prompt"
     )

@@ -245,13 +245,17 @@ async def sync_resource(
     storage: Storage,
     item: LocalResource,
     canonical: str,
+    selected_id: UUID | None,
     versions: dict[str, int],
 ) -> str | None:
     """Stage files under a per-resource lock, then publish under the catalog lock."""
     async with resources_db.holding_files(connection, item.kind, canonical):
+        changed = "resource changed while uploading, retry after reviewing"
         staged = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
-        if (staged.name if staged else item.name) != canonical or (staged and not staged.official):
-            return "resource changed while uploading, retry after reviewing"
+        if (staged.id if staged else None) != selected_id or (
+            staged and (staged.name != canonical or not staged.official)
+        ):
+            return changed
 
         resource_id = staged.id if staged else uuid4()
         storage_name = str(resource_id)
@@ -261,7 +265,7 @@ async def sync_resource(
             else resource_files.resource_prefix(item.kind, storage_name, None, None)
         )
         before = staged.files if staged else {}
-        await resource_files.store(
+        staged_hashes = await resource_files.store(
             storage,
             prefix,
             item.kind,
@@ -275,29 +279,46 @@ async def sync_resource(
         async with transaction(connection):
             await resources_db.lock_catalog(connection)
             row = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
-            if (row and (not row.official or row.name != canonical)) or (
-                (row.id if row else None) != (staged.id if staged else None)
+            if (row.id if row else None) != selected_id or (
+                row and (not row.official or row.name != canonical)
             ):
-                problem = "resource changed while uploading, retry after reviewing"
+                problem = changed
             elif row is None:
                 problem = await seed_resource(connection, item, resource_id, storage_name, versions)
             else:
-                problem = None
-                if row.files != item.hashes or row.version != versions[item.kind]:
-                    await resources_db.update_files(
-                        connection, row.id, item.hashes, versions[item.kind]
-                    )
-                if item.kind == "engine":
-                    settings = engine_settings(item, row)
-                    if settings != row.settings:
-                        await resources_db.update_metadata(
-                            connection, row.id, {"settings": settings}
-                        )
+                problem = await update_resource(connection, item, row, versions)
         if problem:
             if staged is None:
                 await storage.discard_prefix(prefix)
+            else:
+                await resource_files.discard_replaced(storage, prefix, staged_hashes, before)
             return problem
         await resource_files.discard_replaced(storage, prefix, before, item.hashes)
+    return None
+
+
+async def update_resource(
+    connection: Connection,
+    item: LocalResource,
+    row: resources_db.ResourceRow,
+    versions: dict[str, int],
+) -> str | None:
+    """Publish updated files and settings against the locked catalog."""
+    version = versions[item.kind]
+    if item.kind == "engine":
+        settings = engine_settings(item, row)
+        if row.version != version:
+            missing = await resources_db.unavailable_engine_references(
+                connection, settings, versions
+            )
+            if missing:
+                return "upgrade these official defaults first: " + ", ".join(
+                    f"{kind} {name}" for kind, name in missing
+                )
+        if settings != row.settings:
+            await resources_db.update_metadata(connection, row.id, {"settings": settings})
+    if row.files != item.hashes or row.version != version:
+        await resources_db.update_files(connection, row.id, item.hashes, version)
     return None
 
 
@@ -368,10 +389,19 @@ async def run(args: argparse.Namespace) -> None:
                 skipped.add((item.kind, item.name))
                 print(f"{label}: an account's resource already has this name, skipped")
                 continue
-            if not args.apply and item.kind == "engine" and row is None:
-                _, missing = await resolve_seed_references(
-                    connection, item.manifest.settings, versions, synced
-                )
+            if not args.apply and item.kind == "engine":
+                missing = []
+                if row is None:
+                    _, missing = await resolve_seed_references(
+                        connection, item.manifest.settings, versions, synced
+                    )
+                elif row.version != versions[item.kind]:
+                    unavailable = await resources_db.unavailable_engine_references(
+                        connection, engine_settings(item, row), versions
+                    )
+                    missing = [
+                        f"{kind} {name}" for kind, name in unavailable if (kind, name) not in synced
+                    ]
                 if missing:
                     skipped.add((item.kind, item.name))
                     print(f"{label}: missing {', '.join(missing)}, skipped")
@@ -388,7 +418,9 @@ async def run(args: argparse.Namespace) -> None:
             print(f"{label}: {', '.join(changes) if changes else 'up to date'}")
             if not args.apply or not changes:
                 continue
-            problem = await sync_resource(connection, storage, item, canonical, versions)
+            problem = await sync_resource(
+                connection, storage, item, canonical, row.id if row else None, versions
+            )
             if problem:
                 skipped.add((item.kind, item.name))
                 print(f"{label}: {problem}, skipped")

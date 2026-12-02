@@ -15,11 +15,11 @@ from app.models import present, schemas
 from app.resource_kinds import (
     BUILTIN_BACKGROUND,
     SLOTS,
+    THUMBNAIL,
     USER_KINDS,
     ResourceKind,
     check_file,
     default_settings,
-    engine_references,
     parse_settings,
 )
 from app.resource_text import pack_localized_text
@@ -66,6 +66,7 @@ class ResourceEdit(schemas.Schema):
         description: New description.
         author: New free-text credit, blank clears it.
         settings: Setting keys to update. Omit is_default to keep an engine’s default status.
+        skin_locale_changes: Individual engine locale overrides to set or remove (null).
         tags: New Sonolus tags, replacing the existing list.
     """
 
@@ -75,6 +76,7 @@ class ResourceEdit(schemas.Schema):
     description: str | None = None
     author: str | None = None
     settings: dict[str, Any] | None = None
+    skin_locale_changes: dict[str, str | None] | None = None
     tags: list[schemas.ResourceTag] | None = Field(default=None, max_length=20)
 
 
@@ -242,9 +244,10 @@ async def _check_references(
     connection: Connection, settings: dict[str, Any], versions: dict[str, int]
 ) -> None:
     """Keep engine defaults on current official resources."""
-    for kind, name in engine_references(settings):
-        if not await resources_db.official_names(connection, kind, [name], versions[kind]):
-            raise bad_request("error.resource.unknown_reference", kind=kind, name=name)
+    missing = await resources_db.unavailable_engine_references(connection, settings, versions)
+    if missing:
+        kind, name = missing[0]
+        raise bad_request("error.resource.unknown_reference", kind=kind, name=name)
 
 
 async def _check_name(
@@ -533,7 +536,10 @@ async def _apply_metadata(
     """Apply metadata with the resource row and catalog locked in the same transaction."""
     kind = row.kind
     if not row.official and (
-        body.name is not None or body.author is not None or body.settings is not None
+        body.name is not None
+        or body.author is not None
+        or body.settings is not None
+        or body.skin_locale_changes is not None
     ):
         raise bad_request("error.resource.official_only", kind=kind)
     changes: dict[str, Any] = {}
@@ -547,8 +553,19 @@ async def _apply_metadata(
         changes["author"] = _text(context, body.author, "resource_author") or None
     if body.tags is not None:
         changes["tags"] = _tags(context, body.tags)
-    if body.settings is not None:
-        settings = parse_settings(kind, {**row.settings, **body.settings})
+    if body.settings is not None or body.skin_locale_changes is not None:
+        settings = {**row.settings, **(body.settings or {})}
+        if body.skin_locale_changes is not None:
+            if kind != "engine" or "skin_locales" in (body.settings or {}):
+                raise bad_request("error.resource.invalid_settings", kind=kind)
+            locales = dict(settings.get("skin_locales", {}))
+            for locale, skin in body.skin_locale_changes.items():
+                if skin is None:
+                    locales.pop(locale, None)
+                else:
+                    locales[locale] = skin
+            settings["skin_locales"] = locales
+        settings = parse_settings(kind, settings)
         if kind == "engine":
             versions = _versions(context)
             await _check_references(connection, settings, versions)
@@ -644,12 +661,25 @@ async def _save_resource(
         commit_started = False
         try:
             async with transaction(connection):
-                if body is not None:
+                if body is not None or hashes:
                     await resources_db.lock_catalog(connection)
                 row = await _load(connection, kind, name, lock=True)
                 staff = _require_manage(context, principal, row)
                 _check_identity(row, expected_id)
-                version = _versions(context)[kind] if hashes else row.version
+                versions = _versions(context)
+                # Thumbnails do not establish compatibility with a new Sonolus version.
+                runtime_files = {
+                    slot.name for slot in SLOTS[kind] if slot.required and slot != THUMBNAIL
+                }
+                version = versions[kind] if runtime_files <= hashes.keys() else row.version
+                if (
+                    kind == "engine"
+                    and version != row.version
+                    and (
+                        body is None or (body.settings is None and body.skin_locale_changes is None)
+                    )
+                ):
+                    await _check_references(connection, row.settings, versions)
                 if hashes:
                     await resources_db.update_files(
                         connection, row.id, {**row.files, **hashes}, version
