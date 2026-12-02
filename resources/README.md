@@ -46,10 +46,18 @@ holds the ones Sonolus expects. `settings` depends on the kind:
 
 ## Deploying the catalog
 
-Back up the database and coordinate migration 0009 with the backend release. The backend checks
-the exact schema version at startup, so an application-only rollback to the previous backend
-requires restoring a schema-8 backup. Roll out this backend before the dashboard that uses its
-management endpoints.
+Before migration 0009, pause writes, back up the schema-8 database and its referenced storage
+objects, and stop and disable every `clean_orphans` job that uses the old release. The old cleaner
+can delete live official files by mistaking UUID-based prefixes or the original prefixes of
+renamed resources for orphans.
+After upgrading, resume cleanup only with the matching schema-9 cleaner. Run it without
+`--apply` first to inspect the proposed deletions. Roll out this backend before the dashboard.
+
+The previous backend requires schema 8. Restoring the pre-migration backup loses writes committed
+after the backup, and objects referenced by that backup may have been replaced or removed.
+Before restoring, stop writes and cleanup, preserve a separate copy of the current database and
+affected storage objects, and identify post-backup changes to replay or reconcile. Verify that the
+restored records and their files agree before resuming traffic or cleanup.
 
 Deploy the updated Sonolus server before selecting a dashboard-managed background. Before rolling
 Sonolus back, restore engine background settings supported by the old server and let its

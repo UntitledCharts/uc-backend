@@ -133,7 +133,12 @@ def _tags(context: AppContext, tags: list[schemas.ResourceTag]) -> list[dict[str
 
 
 async def _read_files(
-    context: AppContext, kind: ResourceKind, uploads: dict[str, UploadFile | None], whole: bool
+    context: AppContext,
+    kind: ResourceKind,
+    uploads: dict[str, UploadFile | None],
+    whole: bool,
+    *,
+    allow_empty: bool = False,
 ) -> dict[str, bytes]:
     """Read and check uploaded resource files.
 
@@ -142,6 +147,7 @@ async def _read_files(
         kind: Resource kind.
         uploads: Uploaded file per form field.
         whole: Require every file the kind needs, as for a new resource.
+        allow_empty: Accept a multipart save that only changes metadata.
 
     Returns:
         dict[str, bytes]: Contents keyed by item field.
@@ -161,7 +167,7 @@ async def _read_files(
         data = await read_limited(upload, limits.max_file_size, field)
         check_file(slot, data, limits.max_decompressed_size)
         files[slot.name] = data
-    if not files:
+    if not files and not allow_empty:
         raise bad_request("error.resource.no_files")
     return files
 
@@ -515,96 +521,67 @@ async def create_resource(
     return _present(context, row)
 
 
-@router.patch("/{kind}/{name}", response_model=schemas.Resource)
-async def edit_resource(
-    kind: ResourceKind,
-    name: str,
+async def _apply_metadata(
+    context: AppContext,
+    connection: Connection,
+    principal: Principal,
+    row: ResourceRow,
     body: ResourceEdit,
-    context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
-    expected_id: UUID | None = None,
-) -> schemas.Resource:
-    """Change a resource's texts, and an official one's author credit or settings.
-
-    Args:
-        kind: Resource kind.
-        name: Resource name.
-        body: The changes.
-        context: App context.
-        principal: The caller.
-        expected_id: Stable identity of the item shown to the caller.
-
-    Returns:
-        schemas.Resource: The resource after the change.
-    """
-    async with (
-        context.database.connection() as connection,
-        resources_db.holding_files(connection, kind, name),
-        transaction(connection),
+    saved_version: int,
+    staff: bool,
+) -> None:
+    """Apply metadata with the resource row and catalog locked in the same transaction."""
+    kind = row.kind
+    if not row.official and (
+        body.name is not None or body.author is not None or body.settings is not None
     ):
-        await resources_db.lock_catalog(connection)
-        row = await _load(connection, kind, name, lock=True)
-        staff = _require_manage(context, principal, row)
-        _check_identity(row, expected_id)
-        if not row.official and (
-            body.name is not None or body.author is not None or body.settings is not None
-        ):
-            raise bad_request("error.resource.official_only", kind=kind)
-        changes: dict[str, Any] = {}
-        if body.title is not None:
-            changes["title"] = _text(context, body.title, "resource_title", required=True)
-        if body.subtitle is not None:
-            changes["subtitle"] = _text(context, body.subtitle, "resource_subtitle")
-        if body.description is not None:
-            changes["description"] = _text(context, body.description, "resource_description")
-        if body.author is not None:
-            changes["author"] = _text(context, body.author, "resource_author") or None
-        if body.tags is not None:
-            changes["tags"] = _tags(context, body.tags)
-        if body.settings is not None:
-            settings = parse_settings(kind, {**row.settings, **body.settings})
-            if kind == "engine":
-                versions = _versions(context)
-                await _check_references(connection, settings, versions)
-                if settings["is_default"] and not row.settings.get("is_default"):
-                    if row.version != versions[kind]:
-                        raise bad_request("error.resource.outdated_engine")
-                    await resources_db.clear_other_defaults(connection, row.id)
-            changes["settings"] = settings
-        if body.name is not None and body.name != name:
-            await _check_name(connection, kind, body.name, row)
-            changes.update(
-                name=body.name,
-                aliases=[alias for alias in [*row.aliases, row.name] if alias != body.name],
-                storage_name=row.storage_name or row.name,
+        raise bad_request("error.resource.official_only", kind=kind)
+    changes: dict[str, Any] = {}
+    if body.title is not None:
+        changes["title"] = _text(context, body.title, "resource_title", required=True)
+    if body.subtitle is not None:
+        changes["subtitle"] = _text(context, body.subtitle, "resource_subtitle")
+    if body.description is not None:
+        changes["description"] = _text(context, body.description, "resource_description")
+    if body.author is not None:
+        changes["author"] = _text(context, body.author, "resource_author") or None
+    if body.tags is not None:
+        changes["tags"] = _tags(context, body.tags)
+    if body.settings is not None:
+        settings = parse_settings(kind, {**row.settings, **body.settings})
+        if kind == "engine":
+            versions = _versions(context)
+            await _check_references(connection, settings, versions)
+            if settings["is_default"] and not row.settings.get("is_default"):
+                if saved_version != versions[kind]:
+                    raise bad_request("error.resource.outdated_engine")
+                await resources_db.clear_other_defaults(connection, row.id)
+        changes["settings"] = settings
+    if body.name is not None and body.name != row.name:
+        await _check_name(connection, kind, body.name, row)
+        changes.update(
+            name=body.name,
+            aliases=[alias for alias in [*row.aliases, row.name] if alias != body.name],
+            storage_name=row.storage_name or row.name,
+        )
+        await resources_db.rename_references(connection, kind, row.name, body.name)
+    changed = {column: value for column, value in changes.items() if getattr(row, column) != value}
+    if changed:
+        await resources_db.update_metadata(connection, row.id, changed)
+        if staff:
+            await staff_log.record(
+                context,
+                connection,
+                principal,
+                "resource_edit",
+                "resource",
+                _target(row),
+                json.dumps({column: getattr(row, column) for column in changed}),
+                json.dumps(changed),
             )
-            await resources_db.rename_references(connection, kind, row.name, body.name)
-        changed = {
-            column: value for column, value in changes.items() if getattr(row, column) != value
-        }
-        if changed:
-            await resources_db.update_metadata(connection, row.id, changed)
-            if staff:
-                await staff_log.record(
-                    context,
-                    connection,
-                    principal,
-                    "resource_edit",
-                    "resource",
-                    _target(row),
-                    json.dumps({column: getattr(row, column) for column in changed}),
-                    json.dumps(changed),
-                )
-        updated = await _load(connection, kind, body.name or name)
-    return _present(context, updated)
 
 
-@router.put("/{kind}/{name}/files", response_model=schemas.Resource)
-async def replace_files(
-    kind: ResourceKind,
-    name: str,
-    context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+def _resource_uploads(
     thumbnail: Files = None,
     data_file: Files = None,
     texture: Files = None,
@@ -616,36 +593,8 @@ async def replace_files(
     configuration: Files = None,
     rom: Files = None,
     image: Files = None,
-    expected_id: UUID | None = None,
-) -> schemas.Resource:
-    """Replace some of a resource's files, which also moves it to the current Sonolus version.
-
-    Args:
-        kind: Resource kind.
-        name: Resource name.
-        context: App context.
-        principal: The caller.
-        thumbnail: Thumbnail PNG.
-        data_file: Gzip JSON data of a skin, particle or effect.
-        texture: Texture PNG.
-        audio: Audio zip.
-        play_data: Engine play data.
-        watch_data: Engine watch data.
-        preview_data: Engine preview data.
-        tutorial_data: Engine tutorial data.
-        configuration: Engine configuration.
-        rom: Engine ROM.
-        image: Background image PNG.
-        expected_id: Stable identity of the item shown to the caller.
-
-    Returns:
-        schemas.Resource: The resource after the change.
-    """
-    async with context.database.connection() as connection:
-        row = await _load(connection, kind, name)
-    _require_manage(context, principal, row)
-    _check_identity(row, expected_id)
-    uploads = {
+) -> dict[str, UploadFile | None]:
+    return {
         "thumbnail": thumbnail,
         "data": data_file,
         "texture": texture,
@@ -658,36 +607,122 @@ async def replace_files(
         "rom": rom,
         "image": image,
     }
-    files = await _read_files(context, kind, uploads, whole=False)
+
+
+async def _save_resource(
+    context: AppContext,
+    principal: Principal,
+    kind: ResourceKind,
+    name: str,
+    expected_id: UUID | None,
+    *,
+    body: ResourceEdit | None = None,
+    uploads: dict[str, UploadFile | None] | None = None,
+) -> schemas.Resource:
+    """Stage any files, then publish file references and metadata in one commit."""
+    files = {}
+    if uploads is not None:
+        async with context.database.connection() as connection:
+            original = await _load(connection, kind, name)
+        _require_manage(context, principal, original)
+        _check_identity(original, expected_id)
+        expected_id = original.id
+        files = await _read_files(context, kind, uploads, whole=False, allow_empty=body is not None)
+
     async with (
         context.database.connection() as connection,
         resources_db.holding_files(connection, kind, name),
     ):
-        current = await _load(connection, kind, name)
-        if current.id != row.id:
-            raise not_found("error.resource.not_found", kind=kind, name=name)
-        _require_manage(context, principal, current)
-        prefix = resource_files.row_prefix(current)
-        hashes = await resource_files.store(context.storage, prefix, kind, files)
-        async with transaction(connection):
-            locked = await _load(connection, kind, name, lock=True)
-            staff = _require_manage(context, principal, locked)
-            merged = {**locked.files, **hashes}
-            await resources_db.update_files(connection, locked.id, merged, _versions(context)[kind])
-            if staff:
-                await staff_log.record(
-                    context,
-                    connection,
-                    principal,
-                    "resource_files",
-                    "resource",
-                    _target(locked),
-                    None,
-                    ",".join(sorted(hashes)),
+        hashes: dict[str, str] = {}
+        if files:
+            current = await _load(connection, kind, name)
+            _require_manage(context, principal, current)
+            _check_identity(current, expected_id)
+            prefix = resource_files.row_prefix(current)
+            hashes = await resource_files.store(context.storage, prefix, kind, files)
+
+        commit_started = False
+        try:
+            async with transaction(connection):
+                if body is not None:
+                    await resources_db.lock_catalog(connection)
+                row = await _load(connection, kind, name, lock=True)
+                staff = _require_manage(context, principal, row)
+                _check_identity(row, expected_id)
+                version = _versions(context)[kind] if hashes else row.version
+                if hashes:
+                    await resources_db.update_files(
+                        connection, row.id, {**row.files, **hashes}, version
+                    )
+                    if staff:
+                        await staff_log.record(
+                            context,
+                            connection,
+                            principal,
+                            "resource_files",
+                            "resource",
+                            _target(row),
+                            None,
+                            ",".join(sorted(hashes)),
+                        )
+                if body is not None:
+                    await _apply_metadata(context, connection, principal, row, body, version, staff)
+                updated = await _load(connection, kind, (body.name if body else None) or name)
+                commit_started = True
+        except Exception:
+            if hashes and not commit_started:
+                await resource_files.discard_replaced(
+                    context.storage, prefix, hashes, current.files
                 )
-        await resource_files.discard_replaced(context.storage, prefix, locked.files, merged)
-        updated = await _load(connection, kind, name)
+            raise
+        # A rename changes the file lock key. Let orphan cleanup recheck those objects later.
+        if hashes and updated.name == name:
+            await resource_files.discard_replaced(context.storage, prefix, row.files, updated.files)
     return _present(context, updated)
+
+
+@router.patch("/{kind}/{name}", response_model=schemas.Resource)
+async def edit_resource(
+    kind: ResourceKind,
+    name: str,
+    body: ResourceEdit,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    expected_id: UUID | None = None,
+) -> schemas.Resource:
+    """Change a resource's metadata."""
+    return await _save_resource(context, principal, kind, name, expected_id, body=body)
+
+
+@router.put("/{kind}/{name}/files", response_model=schemas.Resource)
+async def replace_files(
+    kind: ResourceKind,
+    name: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    uploads: Annotated[dict[str, UploadFile | None], Depends(_resource_uploads)],
+    expected_id: UUID | None = None,
+) -> schemas.Resource:
+    """Replace supplied files and move the resource to the current Sonolus version."""
+    return await _save_resource(context, principal, kind, name, expected_id, uploads=uploads)
+
+
+@router.patch("/{kind}/{name}/save", response_model=schemas.Resource)
+async def save_resource(
+    kind: ResourceKind,
+    name: str,
+    expected_id: UUID,
+    data: Annotated[str, Form()],
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(oauth=False, banned=False))],
+    uploads: Annotated[dict[str, UploadFile | None], Depends(_resource_uploads)],
+) -> schemas.Resource:
+    """Save metadata and optional replacement files together for one resource."""
+    body = parse_json_form(ResourceEdit, data)
+    assert isinstance(body, ResourceEdit)
+    return await _save_resource(
+        context, principal, kind, name, expected_id, body=body, uploads=uploads
+    )
 
 
 @router.delete("/{kind}/{name}", status_code=204)
