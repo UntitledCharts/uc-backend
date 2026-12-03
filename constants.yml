@@ -104,7 +104,7 @@ staff_actions:
 reports:
   page_size: 20
   max_open_per_account: 20  # open reports one account may have at once
-  chart_reasons: [inappropriate, stolen, official, incomplete, broken, wrong_info, missing_tag, other]  # client strings name each one
+  chart_reasons: [inappropriate, stolen, official, incomplete, wrong_bpm, wrong_info, missing_tag, other]  # client strings name each one
   comment_reasons: [harassment, hate, spam, inappropriate, other]
   resource_reasons: [inappropriate, stolen, broken, other]  # community skins, particles and effects
 
