@@ -957,13 +957,21 @@ class ResourceFile(Schema):
     url: str
 
 
+class ResourceTag(Schema):
+    """A Sonolus tag with display text, an icon, or both."""
+
+    title: str | None = None
+    icon: str | None = None
+
+
 class Resource(Schema):
     """An engine, skin, particle or effect.
 
     Attributes:
+        id: Stable identifier, independent of name and file version.
         kind: engine, skin, particle or effect.
         name: Sonolus item name, unique within the kind.
-        official: Whether it's one of ours from the repo; those have no owner.
+        official: Whether it is staff-managed and has no account owner.
         outdated: Whether its files were uploaded under an older Sonolus version than the current one.
         version: Sonolus item version its files were uploaded under.
         title: Title.
@@ -974,11 +982,14 @@ class Resource(Schema):
         thumbnail: Thumbnail image.
         files: The other files keyed by Sonolus item field, like data, texture or playData.
         settings: Kind-specific settings, only official ones have any set.
+        tags: Sonolus titles and icons shown on the item.
+        aliases: Previous Sonolus names for this item.
         created_at: When it was created.
         updated_at: When it last changed.
         is_own: Whether the caller owns it, only filled in on the details of one resource.
     """
 
+    id: UUID
     kind: str
     name: str
     official: bool
@@ -992,6 +1003,8 @@ class Resource(Schema):
     thumbnail: ResourceFile
     files: dict[str, ResourceFile]
     settings: dict[str, Any]
+    tags: list[ResourceTag] = []
+    aliases: list[str] = []
     created_at: datetime
     updated_at: datetime
     is_own: bool = False

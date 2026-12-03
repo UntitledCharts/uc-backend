@@ -490,11 +490,14 @@ CREATE TABLE resources (
     description text DEFAULT ''::text NOT NULL,
     files jsonb NOT NULL,
     settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    tags jsonb DEFAULT '[]'::jsonb NOT NULL,
+    aliases text[] DEFAULT '{}'::text[] NOT NULL,
+    storage_name text,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT resources_author_check CHECK ((official OR (author IS NULL))),
-    CONSTRAINT resources_engine_check CHECK ((official OR (kind <> 'engine'::text))),
-    CONSTRAINT resources_kind_check CHECK ((kind = ANY (ARRAY['engine'::text, 'skin'::text, 'particle'::text, 'effect'::text]))),
+    CONSTRAINT resources_official_kind_check CHECK ((official OR (kind <> ALL (ARRAY['engine'::text, 'background'::text])))),
+    CONSTRAINT resources_kind_check CHECK ((kind = ANY (ARRAY['engine'::text, 'skin'::text, 'particle'::text, 'effect'::text, 'background'::text]))),
     CONSTRAINT resources_name_check CHECK ((name ~ '^[A-Za-z0-9_-]{1,64}$'::text)),
     CONSTRAINT resources_owner_check CHECK ((official = (owner_id IS NULL)))
 );
@@ -760,6 +763,9 @@ CREATE INDEX idx_reports_chart ON reports USING btree (chart_id, created_at);
 CREATE INDEX idx_reports_open ON reports USING btree (created_at) WHERE (status = 'open'::text);
 
 CREATE UNIQUE INDEX idx_reports_open_target ON reports USING btree (reporter_id, target_type, chart_id, COALESCE(comment_id, 0), COALESCE(record_id, 0)) WHERE ((status = 'open'::text) AND ((target_type = 'chart'::text) OR (comment_id IS NOT NULL) OR (record_id IS NOT NULL)));
+
+CREATE UNIQUE INDEX idx_resources_default_engine ON resources USING btree (kind)
+    WHERE kind = 'engine' AND settings -> 'is_default' = 'true'::jsonb;
 
 CREATE UNIQUE INDEX idx_reports_open_resource ON reports USING btree (reporter_id, resource_id) WHERE ((status = 'open'::text) AND (resource_id IS NOT NULL));
 

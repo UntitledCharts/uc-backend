@@ -407,6 +407,7 @@ def resource(row: ResourceRow, storage: Storage, current_version: int) -> schema
         else None
     )
     return schemas.Resource(
+        id=row.id,
         kind=row.kind,
         name=row.name,
         official=row.official,
@@ -420,6 +421,8 @@ def resource(row: ResourceRow, storage: Storage, current_version: int) -> schema
         thumbnail=located(row.files["thumbnail"]),
         files={name: located(digest) for name, digest in row.files.items() if name != "thumbnail"},
         settings=row.settings,
+        tags=[schemas.ResourceTag.model_validate(tag) for tag in row.tags],
+        aliases=row.aliases,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )

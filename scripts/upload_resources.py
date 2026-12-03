@@ -4,12 +4,22 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.database import resources as resources_db
+from app.database.core import Connection, transaction
 from app.errors import ApiError
-from app.resource_kinds import SLOTS, ResourceKind, check_file, engine_references, parse_settings
+from app.resource_kinds import (
+    BUILTIN_BACKGROUND,
+    SLOTS,
+    ResourceKind,
+    check_file,
+    engine_references,
+    parse_settings,
+)
+from app.resource_text import pack_localized_text
 from app.services import resource_files
 from app.services.storage import Storage
 from app.settings import Constants
@@ -24,7 +34,15 @@ from scripts._common import (
 ROOT = Path(__file__).resolve().parent.parent / "resources"
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # engines point at the other kinds, so those are read and uploaded first
-ORDER: tuple[ResourceKind, ...] = ("skin", "particle", "effect", "engine")
+ORDER: tuple[ResourceKind, ...] = ("skin", "particle", "effect", "background", "engine")
+ENGINE_DASHBOARD_SETTINGS = {
+    "skin",
+    "skin_locales",
+    "effect",
+    "particle",
+    "background",
+    "is_default",
+}
 
 
 class Manifest(BaseModel):
@@ -93,9 +111,12 @@ def read_folder(kind: ResourceKind, folder: Path, constants: Constants) -> Local
     """
     if not NAME.match(folder.name):
         raise _fail(folder, "names may only use letters, numbers, - and _ (64 at most)")
+    if kind == "background" and folder.name in {BUILTIN_BACKGROUND, "configured"}:
+        raise _fail(folder, "this name is reserved for the built-in background")
     try:
         manifest = Manifest.model_validate_json((folder / "resource.json").read_bytes())
         manifest.settings = parse_settings(kind, manifest.settings)
+        manifest.settings.pop("is_default", None)
     except FileNotFoundError:
         raise _fail(folder, "resource.json is missing") from None
     except ValidationError as error:
@@ -105,14 +126,15 @@ def read_folder(kind: ResourceKind, folder: Path, constants: Constants) -> Local
     limits = constants.text.max_lengths
     if not manifest.title.strip():
         raise _fail(folder, "title is blank")
-    for field, value in (
-        ("resource_title", manifest.title),
-        ("resource_subtitle", manifest.subtitle),
-        ("resource_description", manifest.description),
-        ("resource_author", manifest.author or ""),
-    ):
-        if len(value) > limits[field]:
-            raise _fail(folder, f"{field} is longer than {limits[field]} characters")
+    for field in ("title", "subtitle", "description", "author"):
+        value = getattr(manifest, field)
+        if value is None:
+            continue
+        limit_key = f"resource_{field}"
+        try:
+            setattr(manifest, field, pack_localized_text(value, limit_key, limits[limit_key]))
+        except ApiError as error:
+            raise _fail(folder, f"{limit_key} is invalid ({error.code})") from None
     slots = SLOTS[kind]
     known = {slot.repo for slot in slots} | {"resource.json"}
     extra = sorted(path.name for path in folder.iterdir() if path.name not in known)
@@ -140,7 +162,7 @@ def read_folder(kind: ResourceKind, folder: Path, constants: Constants) -> Local
 
 
 def read_repo(constants: Constants) -> list[LocalResource]:
-    """Read every resource folder, refusing engines that point at resources the repo lacks.
+    """Read every resource folder, leaving reference checks to engine seeding.
 
     Args:
         constants: Validated constants.yml.
@@ -157,17 +179,41 @@ def read_repo(constants: Constants) -> list[LocalResource]:
                 for folder in sorted(base.iterdir())
                 if folder.is_dir()
             ]
-    names = {(item.kind, item.name) for item in found}
-    for item in found:
-        if item.kind != "engine":
-            continue
-        for kind, name in engine_references(item.manifest.settings):
-            if (kind, name) not in names:
-                raise _fail(
-                    ROOT / item.kind / item.name,
-                    f"settings point at {kind} {name!r}, which isn't here",
-                )
     return found
+
+
+def engine_settings(item: LocalResource, row: resources_db.ResourceRow) -> dict[str, Any]:
+    """Read operational engine settings from the manifest and keep dashboard defaults."""
+    return {
+        **{
+            key: value
+            for key, value in item.manifest.settings.items()
+            if key not in ENGINE_DASHBOARD_SETTINGS
+        },
+        **{key: value for key, value in row.settings.items() if key in ENGINE_DASHBOARD_SETTINGS},
+    }
+
+
+async def resolve_seed_references(
+    connection: Connection,
+    settings: dict[str, Any],
+    versions: dict[str, int],
+    planned: set[tuple[str, str]],
+) -> tuple[dict[tuple[ResourceKind, str], str], list[str]]:
+    """Resolve current official defaults, accounting for earlier uploads in a dry run."""
+    names: dict[tuple[ResourceKind, str], str] = {}
+    missing = []
+    for kind, name in engine_references(settings):
+        target = await resources_db.get_resource(connection, kind, name, aliases=True)
+        canonical = target.name if target else name
+        if (target and target.official and target.version == versions[kind]) or (
+            kind,
+            canonical,
+        ) in planned:
+            names[kind, name] = canonical
+        else:
+            missing.append(f"{kind} {name}")
+    return names, missing
 
 
 def describe(item: LocalResource, row: resources_db.ResourceRow | None, version: int) -> list[str]:
@@ -187,18 +233,136 @@ def describe(item: LocalResource, row: resources_db.ResourceRow | None, version:
         f"file {name}" for name, digest in item.hashes.items() if row.files.get(name) != digest
     ]
     changes += [f"file {name} removed" for name in row.files if name not in item.hashes]
-    manifest = item.manifest
-    for field, value in (
-        ("title", manifest.title),
-        ("subtitle", manifest.subtitle),
-        ("author", manifest.author),
-        ("description", manifest.description),
-        ("settings", manifest.settings),
-        ("version", version),
-    ):
-        if getattr(row, field) != value:
-            changes.append(field)
+    if row.version != version:
+        changes.append("version")
+    if item.kind == "engine" and row.settings != engine_settings(item, row):
+        changes.append("engine settings")
     return changes
+
+
+async def sync_resource(
+    connection: Connection,
+    storage: Storage,
+    item: LocalResource,
+    canonical: str,
+    selected_id: UUID | None,
+    versions: dict[str, int],
+) -> str | None:
+    """Stage files under a per-resource lock, then publish under the catalog lock."""
+    async with resources_db.holding_files(connection, item.kind, canonical):
+        changed = "resource changed while uploading, retry after reviewing"
+        staged = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
+        if (staged.id if staged else None) != selected_id or (
+            staged and (staged.name != canonical or not staged.official)
+        ):
+            return changed
+
+        resource_id = staged.id if staged else uuid4()
+        storage_name = str(resource_id)
+        prefix = (
+            resource_files.row_prefix(staged)
+            if staged
+            else resource_files.resource_prefix(item.kind, storage_name, None, None)
+        )
+        before = staged.files if staged else {}
+        staged_hashes = await resource_files.store(
+            storage,
+            prefix,
+            item.kind,
+            {
+                name: data
+                for name, data in item.files.items()
+                if before.get(name) != item.hashes[name]
+            },
+        )
+
+        async with transaction(connection):
+            await resources_db.lock_catalog(connection)
+            row = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
+            if (row.id if row else None) != selected_id or (
+                row and (not row.official or row.name != canonical)
+            ):
+                problem = changed
+            elif row is None:
+                problem = await seed_resource(connection, item, resource_id, storage_name, versions)
+            else:
+                problem = await update_resource(connection, item, row, versions)
+        if problem:
+            if staged is None:
+                await storage.discard_prefix(prefix)
+            else:
+                await resource_files.discard_replaced(storage, prefix, staged_hashes, before)
+            return problem
+        await resource_files.discard_replaced(storage, prefix, before, item.hashes)
+    return None
+
+
+async def update_resource(
+    connection: Connection,
+    item: LocalResource,
+    row: resources_db.ResourceRow,
+    versions: dict[str, int],
+) -> str | None:
+    """Publish updated files and settings against the locked catalog."""
+    version = versions[item.kind]
+    if item.kind == "engine":
+        settings = engine_settings(item, row)
+        if row.version != version:
+            missing = await resources_db.unavailable_engine_references(
+                connection, settings, versions
+            )
+            if missing:
+                return "upgrade these official defaults first: " + ", ".join(
+                    f"{kind} {name}" for kind, name in missing
+                )
+        if settings != row.settings:
+            await resources_db.update_metadata(connection, row.id, {"settings": settings})
+    if row.files != item.hashes or row.version != version:
+        await resources_db.update_files(connection, row.id, item.hashes, version)
+    return None
+
+
+async def seed_resource(
+    connection: Connection,
+    item: LocalResource,
+    resource_id: UUID,
+    storage_name: str,
+    versions: dict[str, int],
+) -> str | None:
+    """Publish a new official resource, resolving engine defaults in the locked catalog."""
+    manifest = item.manifest
+    settings = manifest.settings
+    if item.kind == "engine":
+        names, missing = await resolve_seed_references(connection, settings, versions, set())
+        if missing:
+            return f"missing {', '.join(missing)}"
+        settings = {
+            **settings,
+            "skin_locales": {
+                locale: names["skin", name] for locale, name in settings["skin_locales"].items()
+            },
+            **{
+                kind: names[kind, settings[kind]]
+                for kind in ("skin", "effect", "particle", "background")
+                if (kind, settings[kind]) in names
+            },
+        }
+    created = await resources_db.create_resource(
+        connection,
+        resource_id,
+        item.kind,
+        item.name,
+        None,
+        versions[item.kind],
+        manifest.title,
+        manifest.subtitle,
+        manifest.description,
+        item.hashes,
+        settings,
+        author=manifest.author,
+        storage_name=storage_name,
+    )
+    return None if created else "name was taken while uploading, retry"
 
 
 async def run(args: argparse.Namespace) -> None:
@@ -217,76 +381,61 @@ async def run(args: argparse.Namespace) -> None:
         await storage.open()
     try:
         skipped: set[tuple[str, str]] = set()
+        synced: set[tuple[str, str]] = set()
         for item in found:
-            row = await resources_db.get_resource(connection, item.kind, item.name)
+            row = await resources_db.get_resource(connection, item.kind, item.name, aliases=True)
             label = f"{item.kind} {item.name}"
             if row is not None and not row.official:
                 skipped.add((item.kind, item.name))
                 print(f"{label}: an account's resource already has this name, skipped")
                 continue
-            # engines come last, so every resource they use has been decided by now
-            missing = (
-                [
-                    f"{kind} {name}"
-                    for kind, name in engine_references(item.manifest.settings)
-                    if (kind, name) in skipped
-                ]
-                if item.kind == "engine"
-                else []
-            )
-            if missing:
+            if not args.apply and item.kind == "engine":
+                missing = []
+                if row is None:
+                    _, missing = await resolve_seed_references(
+                        connection, item.manifest.settings, versions, synced
+                    )
+                elif row.version != versions[item.kind]:
+                    unavailable = await resources_db.unavailable_engine_references(
+                        connection, engine_settings(item, row), versions
+                    )
+                    missing = [
+                        f"{kind} {name}" for kind, name in unavailable if (kind, name) not in synced
+                    ]
+                if missing:
+                    skipped.add((item.kind, item.name))
+                    print(f"{label}: missing {', '.join(missing)}, skipped")
+                    continue
+            canonical = row.name if row else item.name
+            if (item.kind, canonical) in synced:
                 skipped.add((item.kind, item.name))
-                print(f"{label}: uses skipped {', '.join(missing)}, skipped")
+                print(f"{label}: another folder already supplies {canonical!r}, skipped")
                 continue
+            synced.add((item.kind, canonical))
+            if canonical != item.name:
+                label += f" (now {canonical})"
             changes = describe(item, row, versions[item.kind])
             print(f"{label}: {', '.join(changes) if changes else 'up to date'}")
             if not args.apply or not changes:
                 continue
-            prefix = resource_files.resource_prefix(item.kind, item.name, None, None)
-            async with resources_db.holding_files(connection, item.kind, item.name):
-                row = await resources_db.get_resource(connection, item.kind, item.name)
-                if row is not None and not row.official:
-                    skipped.add((item.kind, item.name))
-                    print(f"{label}: an account's resource took this name meanwhile, skipped")
-                    continue
-                before = row.files if row else {}
-                await resource_files.store(
-                    storage,
-                    prefix,
-                    item.kind,
-                    {
-                        name: data
-                        for name, data in item.files.items()
-                        if before.get(name) != item.hashes[name]
-                    },
-                )
-                manifest = item.manifest
-                await resources_db.put_official(
-                    connection,
-                    item.kind,
-                    item.name,
-                    manifest.author,
-                    versions[item.kind],
-                    manifest.title,
-                    manifest.subtitle,
-                    manifest.description,
-                    item.hashes,
-                    manifest.settings,
-                )
-                await resource_files.discard_replaced(storage, prefix, before, item.hashes)
-        local = {(item.kind, item.name) for item in found}
+            problem = await sync_resource(
+                connection, storage, item, canonical, row.id if row else None, versions
+            )
+            if problem:
+                skipped.add((item.kind, item.name))
+                print(f"{label}: {problem}, skipped")
         records = await connection.fetch(
             "SELECT kind, name FROM resources WHERE official ORDER BY kind, name"
         )
         for record in records:
-            if (record["kind"], record["name"]) not in local:
+            if (record["kind"], record["name"]) not in synced:
                 print(
                     f"{record['kind']} {record['name']}: official but not in resources/, left alone"
                 )
         if not args.apply:
             print("Dry run: nothing uploaded. Run again with --apply.")
         if skipped:
-            raise SystemExit(f"{len(skipped)} resource(s) skipped, rename their folders")
+            raise SystemExit(f"{len(skipped)} resource(s) skipped, see the reasons above")
     finally:
         await connection.close()
         if args.apply:
@@ -297,8 +446,8 @@ def main() -> None:
     """Parse the command line and upload the official resources."""
     parser = argparse.ArgumentParser(
         description=(
-            "Upload resources/<kind>/<name>/ as official engines, skins, particles and effects. "
-            "Existing official resources get the repo's files and metadata back. Dry run by default."
+            "Upload resources/<kind>/<name>/ as official resources. "
+            "Update their files and operational engine settings. Dry run by default."
         )
     )
     add_config_argument(parser)

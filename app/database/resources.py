@@ -9,12 +9,12 @@ from pydantic import BaseModel, field_validator
 
 from app.database.charts import like_pattern
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
-from app.resource_kinds import ResourceKind
+from app.resource_kinds import ResourceKind, engine_references
 
 COLUMNS = """
     r.id, r.kind, r.name, r.official, r.owner_id, a.sonolus_username AS owner_username,
     a.sonolus_handle AS owner_handle, r.author, r.version, r.title, r.subtitle, r.description,
-    r.files, r.settings, r.created_at, r.updated_at
+    r.files, r.settings, r.tags, r.aliases, r.storage_name, r.created_at, r.updated_at
 """
 FROM = "FROM resources r LEFT JOIN accounts a ON a.sonolus_id = r.owner_id"
 
@@ -55,10 +55,13 @@ class ResourceRow(BaseModel):
     description: str
     files: dict[str, str]
     settings: dict[str, Any]
+    tags: list[dict[str, str]]
+    aliases: list[str]
+    storage_name: str | None
     created_at: datetime
     updated_at: datetime
 
-    @field_validator("files", "settings", mode="before")
+    @field_validator("files", "settings", "tags", mode="before")
     @classmethod
     def _decode(cls, value: Any) -> Any:
         """Decode the jsonb columns, which arrive as text.
@@ -77,7 +80,12 @@ CURRENT = "r.version = ($1::jsonb ->> r.kind)::integer"
 
 
 async def get_resource(
-    connection: Connection, kind: ResourceKind, name: str, lock: bool = False
+    connection: Connection,
+    kind: ResourceKind,
+    name: str,
+    lock: bool = False,
+    *,
+    aliases: bool = False,
 ) -> ResourceRow | None:
     """Fetch a resource by kind and name, outdated ones included.
 
@@ -86,6 +94,7 @@ async def get_resource(
         kind: Resource kind.
         name: Resource name.
         lock: Lock the row until the transaction ends.
+        aliases: Also look up previous item names.
 
     Returns:
         ResourceRow | None: The resource, or None.
@@ -93,7 +102,12 @@ async def get_resource(
     return await fetch_one(
         connection,
         ResourceRow,
-        f"SELECT {COLUMNS} {FROM} WHERE r.kind = $1 AND r.name = $2"
+        f"SELECT {COLUMNS} {FROM} WHERE r.kind = $1 AND "
+        + (
+            "(r.name = $2 OR $2 = ANY(r.aliases)) ORDER BY (r.name = $2) DESC, r.name"
+            if aliases
+            else "r.name = $2"
+        )
         + (" FOR UPDATE OF r" if lock else ""),
         kind,
         name,
@@ -150,6 +164,7 @@ async def list_resources(
         args.append(like_pattern(query))
         placeholder = f"${len(args)}"
         columns = (
+            "lower(r.name)",
             "lower(r.title)",
             "lower(r.description)",
             "lower(COALESCE(r.author, ''))",
@@ -175,24 +190,28 @@ async def list_resources(
     return rows, int(total)
 
 
-async def list_official(connection: Connection, versions: dict[str, int]) -> list[ResourceRow]:
-    """List every current official resource, for the Sonolus server.
+async def list_official(
+    connection: Connection, versions: dict[str, int] | None = None
+) -> list[ResourceRow]:
+    """List official resources, limiting to current versions when supplied.
 
     Args:
         connection: Database connection.
-        versions: Current Sonolus version per kind.
+        versions: Current Sonolus version per kind, or None to include outdated resources.
 
     Returns:
         list[ResourceRow]: The resources by kind and title.
     """
+    condition = f"r.official AND {CURRENT}" if versions is not None else "r.official"
+    args = [json.dumps(versions)] if versions is not None else []
     return await fetch_all(
         connection,
         ResourceRow,
         f"""
-        SELECT {COLUMNS} {FROM} WHERE r.official AND {CURRENT}
+        SELECT {COLUMNS} {FROM} WHERE {condition}
         ORDER BY r.kind, lower(r.title), r.name
         """,
-        json.dumps(versions),
+        *args,
     )
 
 
@@ -201,28 +220,35 @@ async def create_resource(
     resource_id: UUID,
     kind: ResourceKind,
     name: str,
-    owner_id: str,
+    owner_id: str | None,
     version: int,
     title: str,
     subtitle: str,
     description: str,
     files: dict[str, str],
     settings: dict[str, Any],
+    *,
+    author: str | None = None,
+    tags: list[dict[str, str]] | None = None,
+    storage_name: str | None = None,
 ) -> bool:
-    """Add an account's resource.
+    """Add an official or community resource.
 
     Args:
         connection: Database connection.
         resource_id: New resource id, its storage folder is named after it.
         kind: Resource kind.
         name: Resource name.
-        owner_id: Uploading account.
+        owner_id: Uploading account, None for an official resource.
         version: Current Sonolus version of the kind.
         title: Title.
         subtitle: Subtitle.
         description: Description.
         files: SHA-1 of each file, keyed by item field.
         settings: Default settings of the kind.
+        author: Credit for an official resource.
+        tags: Sonolus resource tags.
+        storage_name: Stable directory for a new official resource.
 
     Returns:
         bool: False when the kind already has a resource with that name.
@@ -231,9 +257,13 @@ async def create_resource(
         connection,
         """
         INSERT INTO resources (
-            id, kind, name, owner_id, version, title, subtitle, description, files, settings
+            id, kind, name, owner_id, official, version, title, subtitle, description,
+            files, settings, author, tags, storage_name
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)
+        VALUES (
+            $1, $2, $3, $4, $4::text IS NULL, $5, $6, $7, $8,
+            $9::jsonb, $10::jsonb, $11, $12::jsonb, $13
+        )
         ON CONFLICT (kind, name) DO NOTHING RETURNING id
         """,
         resource_id,
@@ -246,6 +276,9 @@ async def create_resource(
         description,
         json.dumps(files),
         json.dumps(settings),
+        author,
+        json.dumps(tags or []),
+        storage_name,
     )
     return value is not None
 
@@ -260,20 +293,99 @@ async def update_metadata(
         resource_id: Resource id.
         changes: Column to new value, among title, subtitle, description, author and settings.
     """
-    allowed = ("title", "subtitle", "description", "author", "settings")
+    allowed = (
+        "name",
+        "aliases",
+        "storage_name",
+        "title",
+        "subtitle",
+        "description",
+        "author",
+        "settings",
+        "tags",
+    )
+    json_columns = {"settings", "tags"}
     sets: list[str] = []
     args: list[object] = [resource_id]
     for column in allowed:
         if column in changes:
             value = changes[column]
-            args.append(json.dumps(value) if column == "settings" else value)
-            sets.append(f"{column} = ${len(args)}" + ("::jsonb" if column == "settings" else ""))
+            args.append(json.dumps(value) if column in json_columns else value)
+            sets.append(f"{column} = ${len(args)}" + ("::jsonb" if column in json_columns else ""))
     if not sets:
         return
     await connection.execute(
         f"UPDATE resources SET {', '.join(sets)}, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
         *args,
     )
+
+
+async def lock_catalog(connection: Connection) -> None:
+    """Serialize writes to names, engine references, and the server default."""
+    await connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('resource-catalog', 0))"
+    )
+
+
+async def clear_other_defaults(connection: Connection, resource_id: UUID) -> None:
+    """Keep only one server default engine."""
+    await connection.execute(
+        """
+        UPDATE resources SET settings = settings - 'is_default', updated_at = CURRENT_TIMESTAMP
+        WHERE kind = 'engine' AND id <> $1 AND settings -> 'is_default' = 'true'::jsonb
+        """,
+        resource_id,
+    )
+
+
+async def rename_references(connection: Connection, kind: ResourceKind, old: str, new: str) -> None:
+    """Update engine and skin settings that refer to a renamed item."""
+    if kind == "engine":
+        await connection.execute(
+            """
+            UPDATE resources SET
+                settings = jsonb_set(
+                    settings, '{engines}',
+                    to_jsonb(array_replace(ARRAY(
+                        SELECT jsonb_array_elements_text(settings -> 'engines')
+                    ), $1, $2))
+                ),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE kind = 'skin' AND (settings -> 'engines') ? $1
+            """,
+            old,
+            new,
+        )
+        return
+    await connection.execute(
+        """
+        UPDATE resources SET
+            settings = jsonb_set(settings, ARRAY[$1::text], to_jsonb($3::text)),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE kind = 'engine' AND settings ->> $1 = $2
+        """,
+        kind,
+        old,
+        new,
+    )
+    if kind == "skin":
+        await connection.execute(
+            """
+            UPDATE resources SET
+                settings = jsonb_set(settings, '{skin_locales}', (
+                    SELECT jsonb_object_agg(locale.key, CASE WHEN locale.value = $1
+                        THEN $2 ELSE locale.value END)
+                    FROM jsonb_each_text(settings -> 'skin_locales') locale
+                )),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE kind = 'engine' AND EXISTS (
+                SELECT 1 FROM jsonb_each_text(settings -> 'skin_locales') locale
+                WHERE locale.value = $1
+            )
+            """,
+            old,
+            new,
+        )
 
 
 async def update_files(
@@ -361,7 +473,7 @@ async def holding_files(
 
 
 async def official_names(
-    connection: Connection, kind: ResourceKind, names: list[str], lock: bool = False
+    connection: Connection, kind: ResourceKind, names: list[str], version: int
 ) -> set[str]:
     """Find which of these names are official resources of a kind.
 
@@ -369,75 +481,30 @@ async def official_names(
         connection: Database connection, inside a transaction when locking.
         kind: Resource kind.
         names: Names to look up.
-        lock: Keep the ones found from being deleted until the transaction ends.
+        version: Required Sonolus item version.
 
     Returns:
         set[str]: The ones that exist and are official.
     """
     records = await connection.fetch(
-        "SELECT name FROM resources WHERE kind = $1 AND official AND name = ANY($2::text[])"
-        + (" FOR SHARE" if lock else ""),
+        "SELECT name FROM resources WHERE kind = $1 AND official"
+        " AND name = ANY($2::text[]) AND version = $3",
         kind,
         names,
+        version,
     )
     return {record["name"] for record in records}
 
 
-async def put_official(
-    connection: Connection,
-    kind: ResourceKind,
-    name: str,
-    author: str | None,
-    version: int,
-    title: str,
-    subtitle: str,
-    description: str,
-    files: dict[str, str],
-    settings: dict[str, Any],
-) -> bool:
-    """Add or fully replace an official resource from the repo.
-
-    Args:
-        connection: Database connection.
-        kind: Resource kind.
-        name: Resource name.
-        author: Free-text credit.
-        version: Current Sonolus version of the kind.
-        title: Title.
-        subtitle: Subtitle.
-        description: Description.
-        files: SHA-1 of every file, keyed by item field.
-        settings: Kind-specific settings.
-
-    Returns:
-        bool: False when an account's resource already has the name.
-    """
-    value = await fetch_value(
-        connection,
-        """
-        INSERT INTO resources (
-            kind, name, official, owner_id, author, version, title, subtitle, description, files,
-            settings
-        )
-        VALUES ($1, $2, true, NULL, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
-        ON CONFLICT (kind, name) DO UPDATE SET
-            author = EXCLUDED.author, version = EXCLUDED.version, title = EXCLUDED.title,
-            subtitle = EXCLUDED.subtitle, description = EXCLUDED.description,
-            files = EXCLUDED.files, settings = EXCLUDED.settings, updated_at = CURRENT_TIMESTAMP
-        WHERE resources.official
-        RETURNING id
-        """,
-        kind,
-        name,
-        author,
-        version,
-        title,
-        subtitle,
-        description,
-        json.dumps(files),
-        json.dumps(settings),
-    )
-    return value is not None
+async def unavailable_engine_references(
+    connection: Connection, settings: dict[str, Any], versions: dict[str, int]
+) -> list[tuple[ResourceKind, str]]:
+    """Find stored engine defaults unavailable in the current official catalog."""
+    missing = []
+    for kind, name in engine_references(settings):
+        if not await official_names(connection, kind, [name], versions[kind]):
+            missing.append((kind, name))
+    return missing
 
 
 async def make_official(
@@ -455,7 +522,7 @@ async def make_official(
         """
         UPDATE resources
         SET official = true, owner_id = NULL, author = $2, settings = $3::jsonb,
-            updated_at = CURRENT_TIMESTAMP
+            storage_name = id::text, updated_at = CURRENT_TIMESTAMP
         WHERE id = $1
         """,
         resource_id,

@@ -118,6 +118,7 @@ resources:
     skin: 4
     particle: 3
     effect: 5
+    background: 2
 
 promotions:
   view_window_hours: 24  # a viewer counts once per promotion per window; view codes last this long
