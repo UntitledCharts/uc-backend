@@ -224,7 +224,7 @@ async def transfer(connection: Connection, chart_id: str, from_id: str, to_id: s
     """
     owner = await fetch_value(
         connection,
-        "SELECT author FROM charts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        "SELECT author FROM charts WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
         chart_id,
     )
     if owner != from_id:

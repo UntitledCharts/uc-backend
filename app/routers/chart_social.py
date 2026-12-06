@@ -651,6 +651,7 @@ async def update_collaborator(
             raise not_found("error.collaboration.not_member")
         if not access.is_owner and "manage" in target.permissions:
             raise forbidden("error.collaboration.cannot_manage_manager")
+        await collaborators_db.lock_chart_members(connection, chart_id)
         await collaborators_db.set_permissions(connection, chart_id, account_id, permissions)
         if sorted(set(permissions)) != sorted(target.permissions):
             await notify.send(
