@@ -562,8 +562,6 @@ async def invite_collaborator(
         access = await load_chart(connection, principal, chart_id)
         permissions = with_read(body.permissions)
         _check_grantable(access, permissions)
-        if body.account_id == access.chart.author:
-            raise bad_request("error.collaboration.owner")
         await social_db.lock_accounts(
             connection, [account.sonolus_id, body.account_id, access.chart.author]
         )
@@ -577,13 +575,17 @@ async def invite_collaborator(
             raise not_found("error.account.not_found")
         if invitee.banned:
             raise conflict("error.collaboration.account_banned")
+        owner = await collaborators_db.lock_chart_members(connection, chart_id)
+        if owner is None:
+            raise not_found("error.chart.not_found")
+        if body.account_id == owner:
+            raise bad_request("error.collaboration.owner")
         if (
             not (await settings_db.get_settings(connection, body.account_id)).collaboration_invites
             or await social_db.blocked_either_way(connection, account.sonolus_id, body.account_id)
-            or await social_db.blocked_either_way(connection, body.account_id, access.chart.author)
+            or await social_db.blocked_either_way(connection, body.account_id, owner)
         ):
             raise forbidden("error.collaboration.invites_disabled")
-        await collaborators_db.lock_chart_members(connection, chart_id)
         if (
             await collaborators_db.count_members(
                 connection,

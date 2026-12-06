@@ -210,7 +210,8 @@ async def drop_offers_between(connection: Connection, chart_id: str, account_id:
 async def transfer(connection: Connection, chart_id: str, from_id: str, to_id: str) -> bool:
     """Hand a chart to one of its collaborators, keeping the old owner as a full collaborator.
 
-    The chart's files stay under the uploader's storage prefix.
+    The chart's files stay under the uploader's storage prefix. Pending invites to accounts the new
+    owner blocked, or that blocked them, are dropped.
 
     Args:
         connection: Database connection inside a transaction.
@@ -254,8 +255,17 @@ async def transfer(connection: Connection, chart_id: str, from_id: str, to_id: s
         to_id,
     )
     await connection.execute(
-        "DELETE FROM chart_collaborator_invites WHERE chart_id = $1 AND sonolus_id = $2",
+        """
+        DELETE FROM chart_collaborator_invites i
+        WHERE i.chart_id = $1
+          AND (i.sonolus_id = $2 OR EXISTS (
+              SELECT 1 FROM account_blocks b
+              WHERE (b.blocker_id = $3 AND b.blocked_id = i.sonolus_id)
+                 OR (b.blocker_id = i.sonolus_id AND b.blocked_id = $3)
+          ))
+        """,
         chart_id,
         from_id,
+        to_id,
     )
     return True

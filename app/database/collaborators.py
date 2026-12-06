@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
+from app.database.social import blocked_either_way
 
 
 class CollaboratorRow(BaseModel):
@@ -246,7 +247,7 @@ async def create_invite(
     return record["id"], bool(record["created"]), record["expires_at"]
 
 
-async def lock_chart_members(connection: Connection, chart_id: str) -> None:
+async def lock_chart_members(connection: Connection, chart_id: str) -> str | None:
     """Lock a chart's row against other member changes until the transaction ends.
 
     Rows that reference the chart can still be inserted meanwhile.
@@ -254,8 +255,13 @@ async def lock_chart_members(connection: Connection, chart_id: str) -> None:
     Args:
         connection: Database connection inside a transaction.
         chart_id: Chart id.
+
+    Returns:
+        str | None: The chart's owner, None when there is no such chart.
     """
-    await connection.execute("SELECT 1 FROM charts WHERE id = $1 FOR NO KEY UPDATE", chart_id)
+    return await fetch_value(
+        connection, "SELECT author FROM charts WHERE id = $1 FOR NO KEY UPDATE", chart_id
+    )
 
 
 async def count_members(
@@ -447,7 +453,8 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
 
     Returns:
         bool: True when the sender owns the chart, or still manages it and holds every
-            permission offered.
+            permission offered, and the invitee hasn't blocked or been blocked by the sender or
+            the owner.
     """
     owner = await connection.fetchval(
         "SELECT author FROM charts WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
@@ -455,6 +462,9 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
     )
     if owner is None or invite.invited_by is None:
         return False
+    for other in {owner, invite.invited_by}:
+        if await blocked_either_way(connection, invite.sonolus_id, other):
+            return False
     if invite.invited_by == owner:
         return True
     granted: list[str] | None = await connection.fetchval(

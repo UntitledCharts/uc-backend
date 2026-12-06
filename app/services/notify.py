@@ -82,8 +82,8 @@ async def new_comment(
 ) -> None:
     """Tell a chart's owner and credited collaborators about a comment, and its replied-to author.
 
-    The replied-to author only gets the reply notification, and only while they can still read the
-    chart. Both group while unread: one per chart, one per replied comment.
+    The replied-to author only gets the reply notification. Only accounts that can still read the
+    chart are told. Both group while unread: one per chart, one per replied comment.
 
     Args:
         connection: Database connection.
@@ -119,10 +119,15 @@ async def new_comment(
             blocked_actor_ids=[commenter.sonolus_id],
             active_only=True,
         )
-    recipients = [chart.author, *(item.id for item in chart.credited)]
+    recipients = [
+        recipient
+        for recipient in [chart.author, *(item.id for item in chart.credited)]
+        if recipient != replied_author
+        and await chart_access.account_can_read(connection, chart, recipient)
+    ]
     await notifications_db.fan_out(
         connection,
-        [recipient for recipient in recipients if recipient != replied_author],
+        recipients,
         "chart_comment",
         TEMPLATE_SEVERITY["chart_comment"],
         grouped_params(commenter, params),
