@@ -325,7 +325,8 @@ class ChartConstants(_Section):
         long_chart_seconds: Charts with their last note later than this get the long tag.
         short_chart_seconds: Charts with their last note earlier than this get the short tag.
         invite_expiry_days: Days a collaboration invite or ownership offer works for.
-        max_collaborators: Collaborators plus pending invites one chart may have.
+        max_collaborators: Collaborators plus pending invites one chart may have before new
+            invites are refused; unbanning an account restores its old places even past it.
         spotlight_nominations: Staff nominations that make a chart a Spotlight Chart, or remove it.
     """
 

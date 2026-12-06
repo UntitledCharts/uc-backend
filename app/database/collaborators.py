@@ -542,7 +542,8 @@ async def take_all_for_account(connection: Connection, sonolus_id: str) -> str |
 async def restore_for_account(connection: Connection, sonolus_id: str, snapshot: str) -> int:
     """Put back collaborations and invites removed by take_all_for_account.
 
-    Charts that no longer exist are skipped, and nothing already present is overwritten.
+    Charts that no longer exist are skipped, and nothing already present is overwritten. The
+    collaborator limit doesn't apply: the account gets back the places it had.
 
     Args:
         connection: Database connection inside a transaction.

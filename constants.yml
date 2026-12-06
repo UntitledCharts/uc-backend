@@ -54,7 +54,7 @@ charts:
   long_chart_seconds: 180  # charts with their last note later than this get the long tag
   short_chart_seconds: 60  # charts with their last note earlier than this get the short tag
   invite_expiry_days: 7  # collaboration invites and ownership offers stop working this long after they're sent
-  max_collaborators: 10  # collaborators plus pending invites per chart
+  max_collaborators: 10  # collaborators plus pending invites per chart before new invites are refused; an unban restores old places even past it
   spotlight_nominations: 5  # staff nominations that make a chart a Spotlight Chart, or remove it; changing it leaves current Spotlight Charts as they are
 
 audio:
