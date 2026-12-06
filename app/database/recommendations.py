@@ -6,7 +6,7 @@ from app.database.core import Connection, fetch_value
 
 PUBLIC_CHART = """
     c.status = 'PUBLIC' AND c.deleted_at IS NULL
-    AND EXISTS (SELECT 1 FROM accounts oa WHERE oa.sonolus_id = c.author AND oa.deleted_at IS NULL)
+    AND c.author NOT IN (SELECT sonolus_id FROM accounts WHERE deleted_at IS NOT NULL)
 """
 
 
@@ -25,7 +25,10 @@ def unseen_by(
     Returns:
         tuple[str, list[Any]]: Conditions on ``c``, each starting with AND, and their parameters.
     """
-    conditions = f"AND c.author <> ALL (${first}::text[]) AND c.id <> ALL (${first + 1}::text[])"
+    conditions = f"""
+        AND c.author NOT IN (SELECT unnest(${first}::text[]))
+        AND c.id NOT IN (SELECT unnest(${first + 1}::text[]))
+    """
     if viewer_id is None:
         return conditions, [hidden_owners, seen_ids]
     viewer = f"${first + 2}"
@@ -317,7 +320,7 @@ async def similar_charts(
         WHERE {PUBLIC_CHART}
           AND c.id <> $1
           AND c.rating BETWEEN $3 - 3 AND $3 + 3
-          AND c.author <> ALL ($6::text[])
+          AND c.author NOT IN (SELECT unnest($6::text[]))
         ORDER BY score DESC, c.id
         LIMIT $5
         """,

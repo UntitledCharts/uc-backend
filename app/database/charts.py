@@ -697,7 +697,7 @@ async def list_charts(
     hidden: str | None = None
     if filters.hidden_owners:
         hidden = query.param(filters.hidden_owners)
-        query.where(f"c.author <> ALL ({hidden}::text[])")
+        query.where(f"c.author NOT IN (SELECT unnest({hidden}::text[]))")
     where_clause = query.where_clause()
     count_params = tuple(query.params)
     liked_select, liked_join = _liked_join(query, viewer_id)
@@ -780,7 +780,7 @@ async def _pick_random(
     if chart_tiers is not None:
         query.where(tier_condition(query, chart_tiers))
     if hidden_owners:
-        query.where(f"c.author <> ALL ({query.param(hidden_owners)}::text[])")
+        query.where(f"c.author NOT IN (SELECT unnest({query.param(hidden_owners)}::text[]))")
     limit = query.param(count)
     rows = await fetch_all(
         connection,

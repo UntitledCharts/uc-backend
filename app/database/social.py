@@ -213,8 +213,9 @@ async def list_followers(
         FollowRow,
         """
         SELECT f.follower_id, f.followee_id, f.notify, f.created_at
-        FROM account_follows f JOIN accounts a ON a.sonolus_id = f.follower_id
-        WHERE f.followee_id = $1 AND a.deleted_at IS NULL
+        FROM account_follows f
+        WHERE f.followee_id = $1
+          AND f.follower_id NOT IN (SELECT sonolus_id FROM accounts WHERE deleted_at IS NOT NULL)
         ORDER BY f.created_at DESC, f.follower_id
         LIMIT $2 OFFSET $3
         """,
@@ -256,8 +257,9 @@ async def list_following(
         FollowRow,
         """
         SELECT f.follower_id, f.followee_id, f.notify, f.created_at
-        FROM account_follows f JOIN accounts a ON a.sonolus_id = f.followee_id
-        WHERE f.follower_id = $1 AND a.deleted_at IS NULL
+        FROM account_follows f
+        WHERE f.follower_id = $1
+          AND f.followee_id NOT IN (SELECT sonolus_id FROM accounts WHERE deleted_at IS NOT NULL)
         ORDER BY f.created_at DESC, f.followee_id
         LIMIT $2 OFFSET $3
         """,

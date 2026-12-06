@@ -837,9 +837,9 @@ CREATE UNIQUE INDEX idx_account_elevation_periods_open ON account_elevation_peri
 
 CREATE INDEX idx_account_follow_notices_followee ON account_follow_notices USING btree (followee_id);
 
-CREATE INDEX idx_account_follows_followee ON account_follows USING btree (followee_id, created_at DESC);
+CREATE INDEX idx_account_follows_followee ON account_follows USING btree (followee_id, created_at DESC, follower_id) INCLUDE (notify);
 
-CREATE INDEX idx_account_follows_follower ON account_follows USING btree (follower_id, created_at DESC);
+CREATE INDEX idx_account_follows_follower ON account_follows USING btree (follower_id, created_at DESC, followee_id) INCLUDE (notify);
 
 CREATE INDEX idx_account_permissions_granted_by ON account_permissions USING btree (granted_by);
 

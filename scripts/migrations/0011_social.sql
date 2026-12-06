@@ -48,9 +48,9 @@ CREATE TABLE account_follows (
     CONSTRAINT account_follows_not_self CHECK ((follower_id <> followee_id))
 );
 
-CREATE INDEX idx_account_follows_followee ON account_follows USING btree (followee_id, created_at DESC);
+CREATE INDEX idx_account_follows_followee ON account_follows USING btree (followee_id, created_at DESC, follower_id) INCLUDE (notify);
 
-CREATE INDEX idx_account_follows_follower ON account_follows USING btree (follower_id, created_at DESC);
+CREATE INDEX idx_account_follows_follower ON account_follows USING btree (follower_id, created_at DESC, followee_id) INCLUDE (notify);
 
 CREATE TABLE account_follow_notices (
     follower_id text NOT NULL REFERENCES accounts(sonolus_id) ON DELETE CASCADE,
