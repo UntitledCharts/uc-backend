@@ -10,7 +10,7 @@ from app.database import charts as charts_db
 from app.database import leaderboards as leaderboards_db
 from app.database.core import Connection
 from app.errors import bad_request
-from app.services import chart_files
+from app.services import chart_files, interests
 from app.services.chart_access import load_chart
 from app.services.uploads import read_limited
 
@@ -152,6 +152,10 @@ async def submit_replay(
     async with context.database.connection() as connection:
         access = await load_chart(connection, principal, chart_id)
         current = await leaderboards_db.get_user_record(connection, chart_id, account.sonolus_id)
+        if current is None and not access.chart.hidden:
+            await interests.record_chart(
+                connection, account.sonolus_id, access.chart, "replay", context.constants.interests
+            )
     if (
         current is not None
         and leaderboards_db.effective_score(
@@ -162,7 +166,7 @@ async def submit_replay(
     ):
         return ReplaySaved(status="unchanged")
     chart = access.chart
-    prefix = f"{chart.author}/{chart.id}/replays/{account.sonolus_id}/"
+    prefix = f"{chart.storage_owner}/{chart.id}/replays/{account.sonolus_id}/"
     data_hash = chart_files.sha1(data)
     config_hash = chart_files.sha1(config)
     new_keys = {prefix + data_hash, prefix + config_hash}

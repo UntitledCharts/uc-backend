@@ -36,7 +36,7 @@ STORAGE_ERRORS = (
 )
 
 CHARTS_QUERY = """
-    SELECT id, author, status::text AS status, title, music_file_hash, chart_file_hash,
+    SELECT id, storage_owner, status::text AS status, title, music_file_hash, chart_file_hash,
         chart_seconds, scheduled_publish IS NOT NULL AS scheduled
     FROM charts
     WHERE deleted_at IS NULL
@@ -77,7 +77,7 @@ class Chart:
 
     Attributes:
         chart_id: Chart id.
-        owner: Owner's Sonolus id, the first segment of the chart's storage keys.
+        storage_owner: Account the chart's files are stored under, the first segment of its keys.
         status: Visibility.
         title: Title.
         music_hash: SHA-1 of the music file.
@@ -87,7 +87,7 @@ class Chart:
     """
 
     chart_id: str
-    owner: str
+    storage_owner: str
     status: str
     title: str
     music_hash: str | None
@@ -160,7 +160,7 @@ class Scan:
         Returns:
             bytes: The file.
         """
-        key = f"{chart.owner}/{chart.chart_id}/{file_hash}"
+        key = f"{chart.storage_owner}/{chart.chart_id}/{file_hash}"
         try:
             stored = await self.storage.get(key)
         except STORAGE_ERRORS as error:
@@ -239,7 +239,7 @@ async def load_charts(database: Database) -> list[Chart]:
     return [
         Chart(
             chart_id=row["id"],
-            owner=row["author"],
+            storage_owner=row["storage_owner"],
             status=row["status"],
             title=row["title"],
             music_hash=row["music_file_hash"],

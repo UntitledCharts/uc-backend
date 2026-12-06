@@ -47,7 +47,7 @@ STORAGE_ERRORS = (ClientError, BotoCoreError, aiohttp.ClientError, StorageError,
 DATABASE_ERRORS = (asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
 
 CHARTS_QUERY = """
-    SELECT id, author, jacket_file_hash, background_v1_file_hash, background_v3_file_hash,
+    SELECT id, storage_owner, jacket_file_hash, background_v1_file_hash, background_v3_file_hash,
            deleted_at IS NOT NULL AS deleted
     FROM charts
     WHERE created_at < $1
@@ -89,14 +89,14 @@ class StoredChart:
 
     Attributes:
         chart_id: Chart id.
-        owner: Owner's Sonolus id, the first segment of the chart's storage keys.
+        storage_owner: Account the chart's files are stored under, the first segment of its keys.
         v1: Hash of its v1 background.
         v3: Hash of its v3 background.
         deleted: Whether it's soft-deleted.
     """
 
     chart_id: str
-    owner: str
+    storage_owner: str
     v1: str
     v3: str
     deleted: bool
@@ -241,7 +241,7 @@ async def load_groups(database: Database, cutoff: datetime, finished: set[str]) 
             row["jacket_file_hash"],
             StoredChart(
                 row["id"],
-                row["author"],
+                row["storage_owner"],
                 row["background_v1_file_hash"],
                 row["background_v3_file_hash"],
                 row["deleted"],
@@ -268,7 +268,7 @@ async def download_jacket(run: Run, group: Group) -> bytes:
     """
     problems: list[str] = []
     for chart in group.charts:
-        key = f"{chart.owner}/{chart.chart_id}/{group.jacket}"
+        key = f"{chart.storage_owner}/{chart.chart_id}/{group.jacket}"
         try:
             stored = await run.storage.get(key)
         except STORAGE_ERRORS as error:
@@ -336,7 +336,7 @@ async def store(run: Run, jacket: str, chart: StoredChart, v1: bytes, v3: bytes)
     if (chart.v1, chart.v3) == (v1_hash, v3_hash):
         run.stats.current += 1
         return None
-    prefix = f"{chart.owner}/{chart.chart_id}/"
+    prefix = f"{chart.storage_owner}/{chart.chart_id}/"
     uploads = [
         (prefix + digest, data, "image/png")
         for digest, data, old in ((v1_hash, v1, chart.v1), (v3_hash, v3, chart.v3))

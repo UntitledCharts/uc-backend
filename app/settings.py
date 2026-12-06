@@ -317,27 +317,29 @@ class ChartConstants(_Section):
     Attributes:
         page_size: Charts per listing page.
         random_count: Charts returned by the random listing.
+        random_pool_size: Charts each worker keeps to pick the random listing from.
         upload_cooldown_seconds: Seconds between uploads of one account.
         deletion_grace_days: Days before soft-deleted charts and accounts are purged.
-        recent_opened_levels_kept: Opened chart ratings remembered per account.
         profile_top_charts: Charts shown on a profile.
         min_public_chart_seconds: Earliest last-note time a chart needs to go public.
         long_chart_seconds: Charts with their last note later than this get the long tag.
         short_chart_seconds: Charts with their last note earlier than this get the short tag.
-        invite_expiry_days: Days a collaboration invite works for.
+        invite_expiry_days: Days a collaboration invite or ownership offer works for.
+        max_collaborators: Collaborators plus pending invites one chart may have.
         spotlight_nominations: Staff nominations that make a chart a Spotlight Chart, or remove it.
     """
 
     page_size: int
     random_count: int
+    random_pool_size: int = Field(ge=1)
     upload_cooldown_seconds: int
     deletion_grace_days: int
-    recent_opened_levels_kept: int
     profile_top_charts: int
     min_public_chart_seconds: float = Field(ge=0)
     long_chart_seconds: float = Field(gt=0)
     short_chart_seconds: float = Field(gt=0)
     invite_expiry_days: int = Field(ge=1)
+    max_collaborators: int = Field(ge=1)
     spotlight_nominations: int = Field(ge=1)
 
 
@@ -490,6 +492,156 @@ class PageConstants(_Section):
     page_size: int
 
 
+class NotificationConstants(_Section):
+    """Notification constants.
+
+    Attributes:
+        page_size: Notifications per page.
+        social_read_days: Days social and comment notifications are kept once read.
+        social_unread_days: Days social and comment notifications are kept unread.
+        release_delay_seconds: Seconds after a visibility or schedule change before followers
+            hear about it, so undoing the change in time cancels the notice.
+    """
+
+    page_size: int = Field(gt=0)
+    social_read_days: int = Field(ge=1)
+    social_unread_days: int = Field(ge=1)
+    release_delay_seconds: int = Field(ge=0)
+
+
+class SocialConstants(_Section):
+    """Follow and block constants.
+
+    Attributes:
+        page_size: Accounts per follower, following and block list page.
+        max_following: Accounts one account may follow.
+        max_blocks: Accounts one account may block.
+    """
+
+    page_size: int = Field(gt=0)
+    max_following: int = Field(ge=1)
+    max_blocks: int = Field(ge=1)
+
+
+class InterestWeights(_Section):
+    """Weight one action adds to an account's interests and to its action clock.
+
+    Attributes:
+        open: Opening a chart; counts for its level and difficulty only.
+        like: Liking a chart.
+        replay: Submitting a replay.
+        comment: Commenting on a chart.
+        search: A structured search, spread over its tags, levels and difficulty.
+        preview: Listening to a chart's preview or audio on the website.
+        dwell: Staying on a chart's page on the website.
+        open_in_sonolus: Opening a chart in Sonolus from the website.
+        download: Downloading a chart from the website.
+        tag_click: Clicking an official tag.
+        own_chart: Tags, level and difficulty the account gives its own chart.
+    """
+
+    open: float = Field(ge=0)
+    like: float = Field(ge=0)
+    replay: float = Field(ge=0)
+    comment: float = Field(ge=0)
+    search: float = Field(ge=0)
+    preview: float = Field(ge=0)
+    dwell: float = Field(ge=0)
+    open_in_sonolus: float = Field(ge=0)
+    download: float = Field(ge=0)
+    tag_click: float = Field(ge=0)
+    own_chart: float = Field(ge=0)
+
+
+class InterestConstants(_Section):
+    """Interest tracking and skill constants.
+
+    Attributes:
+        half_life_actions: Action weight after which an interest counts half; decay follows the
+            account's own activity, not time.
+        weights: Weight of each action.
+        preview_min_seconds: Listening time before a preview counts.
+        dwell_min_seconds: Time on a chart page before it counts.
+        search_repeat_seconds: Seconds an identical search counts once per account and worker.
+        max_level_span: Widest level range a search spreads its weight over; wider ranges count
+            for nothing.
+        skill_min_speed: Slowest playback speed whose records count for skill.
+        skill_min_clears: Charts cleared at a level or harder before skill reaches it.
+        max_activity_events: Website events accepted per request.
+        max_history_charts: Chart ids a logged-out history may hold.
+        max_history_searches: Searches a logged-out history may hold.
+        shown: Strongest interests listed per kind on the interests page.
+    """
+
+    half_life_actions: float = Field(gt=0)
+    weights: InterestWeights
+    preview_min_seconds: float = Field(ge=0)
+    dwell_min_seconds: float = Field(ge=0)
+    search_repeat_seconds: int = Field(ge=0)
+    max_level_span: int = Field(ge=1)
+    skill_min_speed: float = Field(gt=0)
+    skill_min_clears: int = Field(ge=1)
+    max_activity_events: int = Field(ge=1)
+    max_history_charts: int = Field(ge=1)
+    max_history_searches: int = Field(ge=0)
+    shown: int = Field(ge=1)
+
+
+class RecommendationConstants(_Section):
+    """Related charts, For you and follow suggestion constants.
+
+    Attributes:
+        related_stored: Related charts stored per chart.
+        related_shown: Related charts returned.
+        related_min_shared_users: People who engaged with both charts before they count as related.
+        related_recent_per_user: Latest engaged charts per person used for related charts.
+        related_like_weight: Weight of a like in related charts.
+        related_replay_weight: Weight of a submitted replay in related charts.
+        related_comment_weight: Weight of comments in related charts.
+        related_shrinkage: Shared accounts at which a related chart's similarity counts half.
+        related_interval_minutes: Minutes between related chart updates.
+        related_full_days: Days after which an update rebuilds every chart instead of only the
+            charts with new engagement.
+        site_shares_hours: Hours between refreshes of the site-wide tag and tier shares.
+        related_content_weight: Weight of content similarity filling up thin related lists.
+        max_per_charter: Most charts of one owner in a recommendation list.
+        for_you_count: Charts returned by For you.
+        for_you_candidates: Charts For you scores before picking.
+        for_you_recent_days: Age in days of the newest charts For you considers by interest.
+        for_you_collaborative_weight: For you weight of being related to recently engaged charts.
+        for_you_preference_weight: For you weight of fitting the interests.
+        for_you_followed_weight: For you weight of being by a followed account.
+        for_you_popularity_weight: For you weight of time-decayed likes.
+        for_you_freshness_weight: For you weight of being new.
+        for_you_freshness_days: Days over which freshness falls to about a third.
+        follow_suggestions: Accounts suggested to follow.
+    """
+
+    related_stored: int = Field(ge=1)
+    related_shown: int = Field(ge=1)
+    related_min_shared_users: int = Field(ge=1)
+    related_recent_per_user: int = Field(ge=1)
+    related_like_weight: float = Field(ge=0)
+    related_replay_weight: float = Field(ge=0)
+    related_comment_weight: float = Field(ge=0)
+    related_shrinkage: float = Field(ge=0)
+    related_interval_minutes: int = Field(ge=1)
+    related_full_days: float = Field(gt=0)
+    site_shares_hours: float = Field(gt=0)
+    related_content_weight: float = Field(ge=0)
+    max_per_charter: int = Field(ge=1)
+    for_you_count: int = Field(ge=1)
+    for_you_candidates: int = Field(ge=1)
+    for_you_recent_days: int = Field(ge=1)
+    for_you_collaborative_weight: float = Field(ge=0)
+    for_you_preference_weight: float = Field(ge=0)
+    for_you_followed_weight: float = Field(ge=0)
+    for_you_popularity_weight: float = Field(ge=0)
+    for_you_freshness_weight: float = Field(ge=0)
+    for_you_freshness_days: float = Field(gt=0)
+    follow_suggestions: int = Field(ge=1)
+
+
 class LeaderboardConstants(_Section):
     """Leaderboard paging constants.
 
@@ -517,7 +669,7 @@ class PromotionConstants(_Section):
         guest_show_chance: Chance for anonymous viewers.
         high_click_rate: Click rate reaching the highest chance.
         confidence_views: Views before a user's own click rate fully decides.
-        min_opens_for_range: Opened levels before a preferred rating range is used.
+        min_level_weight_for_range: Level interest weight before a preferred rating range is used.
         max_range_sigma: Spread above which no preferred range is assumed.
         min_range_sigma: Smallest spread used for a preferred range.
         below_range_sigma_factor: Spread multiplier for promotions below the range.
@@ -535,7 +687,7 @@ class PromotionConstants(_Section):
     guest_show_chance: float
     high_click_rate: float
     confidence_views: int
-    min_opens_for_range: int
+    min_level_weight_for_range: float
     max_range_sigma: float
     min_range_sigma: float
     below_range_sigma_factor: float
@@ -594,7 +746,10 @@ class Constants(_Section):
         oauth: OAuth provider lifetimes.
         connections: Sign-in provider constants.
         comments: Comment paging.
-        notifications: Notification paging.
+        notifications: Notification paging and retention.
+        social: Follow and block constants.
+        interests: Interest and skill tracking constants.
+        recommendations: Related charts, For you and follow suggestion constants.
         leaderboards: Leaderboard paging.
         staff_actions: Staff action paging.
         reports: Report constants.
@@ -615,7 +770,10 @@ class Constants(_Section):
     oauth: OAuthConstants
     connections: ConnectionConstants
     comments: PageConstants
-    notifications: PageConstants
+    notifications: NotificationConstants
+    social: SocialConstants
+    interests: InterestConstants
+    recommendations: RecommendationConstants
     leaderboards: LeaderboardConstants
     staff_actions: PageConstants
     reports: ReportConstants

@@ -17,15 +17,27 @@ from app.database import accounts as accounts_db
 from app.database import charts as charts_db
 from app.database import collaborators as collaborators_db
 from app.database import leaderboards as leaderboards_db
+from app.database import ownership as ownership_db
+from app.database import recommendations as recommendations_db
 from app.database import reviews as reviews_db
+from app.database import social as social_db
 from app.database import spotlight as spotlight_db
 from app.database import staff_actions as staff_actions_db
 from app.database import visibility_changes as visibility_changes_db
-from app.database.charts import ChartFilters, SortBy
+from app.database.charts import ChartFilters, Ownership, SortBy
 from app.database.core import Connection
 from app.errors import ApiError, bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
-from app.services import audio, chart_files, conversion_runner, notify, purge, staff_log
+from app.services import (
+    audio,
+    chart_files,
+    conversion_runner,
+    interests,
+    notify,
+    purge,
+    recommendations,
+    staff_log,
+)
 from app.services.chart_access import (
     ChartAccess,
     check_chart_id,
@@ -189,6 +201,16 @@ class TierBody(schemas.Schema):
     """
 
     tier: int = Field(ge=0, le=MAX_CHART_TIER)
+
+
+class TransferBody(schemas.Schema):
+    """Who to offer a chart to.
+
+    Attributes:
+        account_id: A collaborator of the chart.
+    """
+
+    account_id: str
 
 
 class ReviewBody(schemas.Schema):
@@ -631,6 +653,8 @@ async def list_charts(
     author_includes: str | None = None,
     meta_includes: str | None = None,
     owner_handle: Annotated[int | None, Query(ge=BIGINT_MIN, le=BIGINT_MAX)] = None,
+    ownership: Ownership = "all",
+    following: bool = False,
     sort_by: SortBy = "created_at",
     sort_order: Literal["desc", "asc"] = "desc",
 ) -> schemas.Page[schemas.Chart]:
@@ -640,8 +664,9 @@ async def list_charts(
         context: App context.
         principal: The caller.
         page: Zero-based page.
-        status: PUBLIC, or the caller's own PUBLIC_MINE, UNLISTED, PRIVATE or ALL charts; with
-            owner_handle, staff who see hidden charts get that owner's charts of this status.
+        status: PUBLIC, or the PUBLIC_MINE, UNLISTED, PRIVATE or ALL charts the caller owns or
+            collaborates on, each with the caller's chart permissions; with owner_handle, staff who
+            see hidden charts get that owner's charts of this status.
         chart_tiers: Only these comma-separated staff tiers (0 not picked, 1 staff pick, 2 Spotlight
             Chart), empty for none.
         min_rating: Lowest rating level.
@@ -661,6 +686,9 @@ async def list_charts(
         author_includes: Substring of ``charter#handle``.
         meta_includes: Substring of title, description, artists, charter, or any tag.
         owner_handle: Only charts of the owner with this handle.
+        ownership: For the caller's own lists: all, only owned (mine) or only shared with them
+            (others).
+        following: Only charts owned by or crediting accounts the caller follows.
         sort_by: Sort key.
         sort_order: Sort direction.
 
@@ -698,7 +726,8 @@ async def list_charts(
             principal.require_scope("chart:read")
         if owner_handle is not None:
             raise bad_request("error.chart.own_list_with_owner")
-        filters.owned_by = account.sonolus_id
+        filters.member_id = account.sonolus_id
+        filters.ownership = ownership
     elif owner_handle is not None:
         filters.owner_handle = owner_handle
     if liked_by or commented_on:
@@ -706,11 +735,31 @@ async def list_charts(
         principal.require_scope("user:read")
         filters.liked_by = account.sonolus_id if liked_by else None
         filters.commented_by = account.sonolus_id if commented_on else None
+    follower_id = principal.require_account().sonolus_id if following else None
+    if follower_id is not None:
+        principal.require_scope("user:read")
+    browsing = status == "PUBLIC" and owner_handle is None and not (liked_by or commented_on)
     page_size = context.constants.charts.page_size
     async with context.database.connection() as connection:
+        if follower_id is not None:
+            filters.followee_ids = await social_db.followee_ids(connection, follower_id)
+        if browsing:
+            filters.hidden_owners = await social_db.blocked_ids(connection, principal.sonolus_id)
         rows, total = await charts_db.list_charts(
             connection, filters, page, page_size, principal.sonolus_id
         )
+        tracked_id = interests.tracked_account(principal)
+        if browsing and page == 0 and tracked_id is not None:
+            await interests.record_search(
+                connection,
+                tracked_id,
+                context.constants.interests,
+                filters.tag_query,
+                min_rating,
+                max_rating,
+                difficulty,
+                filters.chart_tiers,
+            )
     return schemas.Page[schemas.Chart](
         items=[present.chart(row, context.storage) for row in rows],
         page=page,
@@ -739,10 +788,97 @@ async def random_charts(
         rows = await charts_db.random_charts(
             connection,
             context.constants.charts.random_count,
+            context.constants.charts.random_pool_size,
             principal.sonolus_id,
             parse_tiers(chart_tiers),
+            await social_db.blocked_ids(connection, principal.sonolus_id),
         )
     return [present.chart(row, context.storage) for row in rows]
+
+
+async def _for_you(
+    context: AppContext, principal: Principal, history: schemas.History | None
+) -> list[schemas.Chart]:
+    """Pick charts for the caller, from their account or a logged-out browser's history.
+
+    Args:
+        context: App context.
+        principal: The caller.
+        history: Logged-out history, ignored for logged-in accounts.
+
+    Returns:
+        list[schemas.Chart]: The charts.
+    """
+    constants = context.constants
+    viewer_id = interests.tracked_account(principal)
+    async with context.database.connection() as connection:
+        profile: interests.Profile | None = None
+        seeds: list[str] = []
+        followees: list[str] = []
+        if viewer_id is not None:
+            profile = await interests.load_profile(connection, viewer_id, constants.interests)
+            if profile is not None:
+                seeds = await recommendations_db.recently_engaged(
+                    connection, viewer_id, recommendations.SEED_CHARTS
+                )
+            followees = await social_db.followee_ids(connection, viewer_id)
+        elif history is not None:
+            profile = await interests.history_profile(connection, constants.interests, history)
+            seeds = list(
+                dict.fromkeys(
+                    reversed(history.chart_ids[-constants.interests.max_history_charts :])
+                )
+            )
+        rows = await recommendations.for_you(
+            connection,
+            constants.recommendations,
+            viewer_id,
+            profile,
+            seeds,
+            followees,
+            await social_db.blocked_ids(connection, viewer_id),
+        )
+    return [present.chart(row, context.storage) for row in rows]
+
+
+@router.get("/for-you", response_model=list[schemas.Chart])
+async def for_you(
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+) -> list[schemas.Chart]:
+    """Pick public charts for the caller from what they play, like and follow.
+
+    Without an account or interests it falls back to popular and fresh charts.
+
+    Args:
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        list[schemas.Chart]: The charts, best first.
+    """
+    return await _for_you(context, principal, None)
+
+
+@router.post("/for-you", response_model=list[schemas.Chart])
+async def for_you_from_history(
+    body: schemas.History,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+) -> list[schemas.Chart]:
+    """Pick public charts for a logged-out browser from the history it keeps on the device.
+
+    Logged-in callers get their account's picks and the history is ignored.
+
+    Args:
+        body: The browser's history.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        list[schemas.Chart]: The charts, best first.
+    """
+    return await _for_you(context, principal, body)
 
 
 @router.get("/review-queue", response_model=schemas.Page[schemas.Chart])
@@ -904,6 +1040,7 @@ async def upload_chart(
                 {
                     "id": chart_id,
                     "author": account.sonolus_id,
+                    "storage_owner": account.sonolus_id,
                     "rating": Decimal(metadata.rating),
                     "description": metadata.description,
                     "chart_author": metadata.author,
@@ -923,6 +1060,16 @@ async def upload_chart(
             await reviews_db.add_first_revision(connection, chart_id)
             row = await charts_db.get_chart(connection, chart_id, account.sonolus_id)
             assert row is not None
+            own = interests.own_chart_activity(
+                context.constants.interests.weights.own_chart,
+                chosen_tags,
+                Decimal(metadata.rating),
+                metadata.difficulty,
+            )
+            if own is not None and interests.tracked_account(principal) is not None:
+                await interests.record_activity(
+                    connection, account.sonolus_id, own, context.constants.interests
+                )
     except BaseException:
         await release_cooldown(context, account.sonolus_id, cooldown)
         if uploaded:
@@ -955,17 +1102,10 @@ async def get_chart(
     """
     async with context.database.connection() as connection:
         access = await load_chart(connection, principal, chart_id)
-        if (
-            principal.account is not None
-            and not principal.is_oauth
-            and not is_preview
-            and not access.chart.hidden
-        ):
-            await accounts_db.record_opened_level(
-                connection,
-                principal.account.sonolus_id,
-                int(round(access.chart.rating)),
-                context.constants.charts.recent_opened_levels_kept,
+        tracked_id = interests.tracked_account(principal)
+        if tracked_id is not None and not is_preview and not access.chart.hidden:
+            await interests.record_chart(
+                connection, tracked_id, access.chart, "open", context.constants.interests
             )
     return details(context, access)
 
@@ -1100,7 +1240,7 @@ async def edit_chart(
     editor_id = principal.require_account().sonolus_id
     cooldown = await reserve_cooldown(context, editor_id) if raw_files else None
     current = {column: getattr(chart, column) for column in charts_db.FILE_COLUMNS}
-    prefix = f"{chart.author}/{chart.id}/"
+    prefix = f"{chart.storage_owner}/{chart.id}/"
     uploaded: list[str] = []
     try:
         new_files: dict[str, tuple[bytes, str]] = {}
@@ -1211,6 +1351,18 @@ async def edit_chart(
                 if staff_edit and column in values and values[column] != getattr(locked, attribute)
             }
             await charts_db.update_chart(connection, chart.id, values)
+            own = interests.own_chart_activity(
+                context.constants.interests.weights.own_chart,
+                [tag for tag in chosen_tags or [] if tag not in locked.tags],
+                edit.rating if "rating" in sent and edit.rating != locked.rating else None,
+                edit.difficulty
+                if "difficulty" in sent and edit.difficulty != locked.difficulty
+                else None,
+            )
+            if own is not None and not staff_edit and interests.tracked_account(principal):
+                await interests.record_activity(
+                    connection, editor_id, own, context.constants.interests
+                )
             if gameplay_changed:
                 await leaderboards_db.delete_chart_records(connection, chart.id)
             if revision_changes:
@@ -1490,13 +1642,20 @@ async def set_visibility(
             raise not_found("error.chart.not_found")
         if (body.status == "PUBLIC" and state.status != "PUBLIC") or publish_at is not None:
             require_publishable(context, state)
-        change = await charts_db.set_status(connection, chart_id, body.status)
+        change = await charts_db.set_status(
+            connection, chart_id, body.status, context.constants.notifications.release_delay_seconds
+        )
         if change is None:
             raise not_found("error.chart.not_found")
         if change.previous_scheduled_publish is not None:
             schedule = (change.previous_scheduled_publish, None)
         elif reschedule:
-            _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
+            _, previous = await charts_db.set_scheduled_publish(
+                connection,
+                chart_id,
+                publish_at,
+                context.constants.notifications.release_delay_seconds,
+            )
             if previous != publish_at:
                 schedule = (previous, publish_at)
         if by_staff:
@@ -1670,7 +1829,9 @@ async def set_schedule(
         if state.status == "PUBLIC":
             raise bad_request("error.chart.already_public")
         require_publishable(context, state)
-        _, previous = await charts_db.set_scheduled_publish(connection, chart_id, publish_at)
+        _, previous = await charts_db.set_scheduled_publish(
+            connection, chart_id, publish_at, context.constants.notifications.release_delay_seconds
+        )
         if previous != publish_at:
             await visibility_changes_db.record_schedule_change(
                 connection,
@@ -1720,7 +1881,9 @@ async def cancel_schedule(
     if access.chart.scheduled_publish is None:
         raise not_found("error.chart.not_scheduled")
     async with context.database.transaction() as connection:
-        _, previous = await charts_db.set_scheduled_publish(connection, chart_id, None)
+        _, previous = await charts_db.set_scheduled_publish(
+            connection, chart_id, None, context.constants.notifications.release_delay_seconds
+        )
         if previous is not None:
             await visibility_changes_db.record_schedule_change(
                 connection,
@@ -1829,8 +1992,13 @@ async def like_chart(
     """
     account = principal.require_account()
     async with context.database.connection() as connection:
-        await load_chart(connection, principal, chart_id)
-        await charts_db.add_like(connection, chart_id, account.sonolus_id)
+        access = await load_chart(connection, principal, chart_id)
+        added = await charts_db.add_like(connection, chart_id, account.sonolus_id)
+        tracked_id = interests.tracked_account(principal)
+        if added and tracked_id is not None and not access.chart.hidden:
+            await interests.record_chart(
+                connection, tracked_id, access.chart, "like", context.constants.interests
+            )
     return Response(status_code=204)
 
 
@@ -2069,3 +2237,144 @@ async def chart_revisions(
         reviews = await reviews_db.list_reviews(connection, chart_id)
         changes = await visibility_changes_db.list_changes(connection, chart_id)
     return present.chart_revisions(revisions, reviews, changes)
+
+
+@router.get("/{chart_id}/related", response_model=list[schemas.Chart])
+async def related_charts(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+) -> list[schemas.Chart]:
+    """List public charts related to a chart: played and liked by the same people, or alike.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        list[schemas.Chart]: The charts, best first.
+    """
+    viewer_id = principal.sonolus_id
+    async with context.database.connection() as connection:
+        access = await load_chart(connection, principal, chart_id)
+        rows = await recommendations.related(
+            connection,
+            context.constants.recommendations,
+            access.chart,
+            viewer_id,
+            await social_db.blocked_ids(connection, viewer_id),
+        )
+    return [present.chart(row, context.storage) for row in rows]
+
+
+@router.post("/{chart_id}/transfer", response_model=schemas.OwnershipOffer)
+async def offer_chart(
+    chart_id: str,
+    body: TransferBody,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[
+        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
+    ],
+) -> schemas.OwnershipOffer:
+    """Offer a chart to one of its collaborators, replacing the chart's earlier offer.
+
+    The chart changes hands once they accept; the owner then stays on as a full collaborator.
+
+    Args:
+        chart_id: Chart id.
+        body: Who to offer it to.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.OwnershipOffer: The offer.
+    """
+    account = principal.require_account()
+    expiry = context.constants.charts.invite_expiry_days
+    async with context.database.transaction() as connection:
+        access = await load_chart(connection, principal, chart_id)
+        if not access.is_owner:
+            raise forbidden("error.ownership.not_owner")
+        if access.chart.deleted_at is not None:
+            raise not_found("error.chart.not_found")
+        if await collaborators_db.get_collaborator(connection, chart_id, body.account_id) is None:
+            raise bad_request("error.ownership.not_collaborator")
+        target = await accounts_db.get_account(connection, body.account_id)
+        if target is None or target.deleted_at is not None:
+            raise not_found("error.account.not_found")
+        if target.banned:
+            raise conflict("error.collaboration.account_banned")
+        if await social_db.blocked_either_way(connection, account.sonolus_id, body.account_id):
+            raise forbidden("error.ownership.blocked")
+        previous = await ownership_db.get_offer(connection, chart_id, expiry)
+        offer = await ownership_db.create_offer(
+            connection, chart_id, account.sonolus_id, body.account_id, expiry
+        )
+        if previous is None or previous.to_id != body.account_id:
+            await notify.send(
+                connection,
+                account.sonolus_id,
+                body.account_id,
+                "ownership_offer",
+                {
+                    "chart": access.chart.title,
+                    "chart_id": chart_id,
+                    "owner": notify.account_label(account),
+                    "owner_id": account.sonolus_id,
+                    "expires_at": offer.expires_at.isoformat(),
+                },
+            )
+    return present.ownership_offer(offer, context.storage)
+
+
+@router.get("/{chart_id}/transfer", response_model=schemas.OwnershipOffer)
+async def get_chart_offer(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+) -> schemas.OwnershipOffer:
+    """Return a chart's pending ownership offer, to its owner or the collaborator offered it.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.OwnershipOffer: The offer.
+    """
+    account = principal.require_account()
+    async with context.database.connection() as connection:
+        await load_chart(connection, principal, chart_id)
+        offer = await ownership_db.get_offer(
+            connection, chart_id, context.constants.charts.invite_expiry_days
+        )
+    if offer is None or account.sonolus_id not in (offer.from_id, offer.to_id):
+        raise not_found("error.ownership.offer_not_found")
+    return present.ownership_offer(offer, context.storage)
+
+
+@router.delete("/{chart_id}/transfer", status_code=204)
+async def cancel_chart_offer(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+) -> Response:
+    """Withdraw a chart's ownership offer.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        Response: Empty response.
+    """
+    async with context.database.connection() as connection:
+        access = await load_chart(connection, principal, chart_id)
+        if not access.is_owner:
+            raise forbidden("error.ownership.not_owner")
+        if not await ownership_db.cancel_offer(connection, chart_id):
+            raise not_found("error.ownership.offer_not_found")
+    return Response(status_code=204)

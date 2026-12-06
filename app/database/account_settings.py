@@ -14,12 +14,14 @@ class AccountSettingsRow(BaseModel):
         collaboration_invites: Whether others may invite the account to collaborate on charts.
         notifications: Notification template to whether it's sent, for the templates people may
             turn off; a template left out is sent.
+        interest_tracking: Whether interests are recorded and used, and skill is shown.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     collaboration_invites: bool = True
     notifications: dict[str, bool] = {}
+    interest_tracking: bool = True
 
 
 async def get_settings(connection: Connection, sonolus_id: str) -> AccountSettingsRow:

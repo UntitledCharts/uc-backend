@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.database.core import Connection, fetch_all, fetch_one
+from app.database.core import Connection, fetch_all, fetch_one, fetch_value
 
 
 class CollaboratorRow(BaseModel):
@@ -39,7 +39,12 @@ class InviteRow(BaseModel):
         sonolus_id: Invited account id.
         permissions: Chart permissions offered.
         invited_by: Inviting account id.
+        inviter_username: Inviting account's display name.
+        inviter_handle: Inviting account's handle.
+        storage_owner: Account the chart's files are stored under.
+        jacket_file_hash: Chart jacket hash.
         created_at: Invite time.
+        expires_at: When the invite stops working.
     """
 
     id: UUID
@@ -48,7 +53,33 @@ class InviteRow(BaseModel):
     sonolus_id: str
     permissions: list[str]
     invited_by: str | None = None
+    inviter_username: str | None = None
+    inviter_handle: int | None = None
+    storage_owner: str
+    jacket_file_hash: str
     created_at: datetime
+    expires_at: datetime
+
+
+def _invite_select(source: str, expiry: str) -> str:
+    """Select invites with their chart and inviter.
+
+    Args:
+        source: Invite table or CTE, aliased i.
+        expiry: Placeholder of the expiry days parameter.
+
+    Returns:
+        str: The query start, up to WHERE.
+    """
+    return f"""
+        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by,
+               ia.sonolus_username AS inviter_username, ia.sonolus_handle AS inviter_handle,
+               c.storage_owner, c.jacket_file_hash, i.created_at,
+               i.created_at + make_interval(days => {expiry}) AS expires_at
+        FROM {source} i
+        JOIN charts c ON c.id = i.chart_id
+        LEFT JOIN accounts ia ON ia.sonolus_id = i.invited_by AND ia.deleted_at IS NULL
+    """
 
 
 async def get_collaborator(
@@ -215,6 +246,39 @@ async def create_invite(
     return record["id"], bool(record["created"]), record["expires_at"]
 
 
+async def count_members(
+    connection: Connection, chart_id: str, expiry_days: int, excluding: str
+) -> int:
+    """Count a chart's collaborators and live invites, leaving one account out.
+
+    Args:
+        connection: Database connection.
+        chart_id: Chart id.
+        expiry_days: Days an invite works for.
+        excluding: Account whose collaboration or invite is left out.
+
+    Returns:
+        int: The count.
+    """
+    return int(
+        await fetch_value(
+            connection,
+            """
+            SELECT (
+                SELECT COUNT(*) FROM chart_collaborators WHERE chart_id = $1 AND sonolus_id <> $3
+            ) + (
+                SELECT COUNT(*) FROM chart_collaborator_invites
+                WHERE chart_id = $1 AND sonolus_id <> $3
+                  AND created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
+            )
+            """,
+            chart_id,
+            expiry_days,
+            excluding,
+        )
+    )
+
+
 async def list_invites_for_account(
     connection: Connection, sonolus_id: str, expiry_days: int
 ) -> list[InviteRow]:
@@ -231,9 +295,8 @@ async def list_invites_for_account(
     return await fetch_all(
         connection,
         InviteRow,
-        """
-        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
-        FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
+        _invite_select("chart_collaborator_invites", "$2")
+        + """
         WHERE i.sonolus_id = $1 AND c.deleted_at IS NULL AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
@@ -258,9 +321,8 @@ async def list_invites_for_chart(
     return await fetch_all(
         connection,
         InviteRow,
-        """
-        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
-        FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
+        _invite_select("chart_collaborator_invites", "$2")
+        + """
         WHERE i.chart_id = $1 AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
@@ -290,9 +352,10 @@ async def take_invite(
         WITH taken AS (
             DELETE FROM chart_collaborator_invites WHERE id = $1 AND sonolus_id = $2 RETURNING *
         )
-        SELECT t.id, t.chart_id, c.title AS chart_title, t.sonolus_id, t.permissions, t.invited_by, t.created_at
-        FROM taken t JOIN charts c ON c.id = t.chart_id
-        WHERE t.created_at > CURRENT_TIMESTAMP - make_interval(days => $3)
+        """
+        + _invite_select("taken", "$3")
+        + """
+        WHERE i.created_at > CURRENT_TIMESTAMP - make_interval(days => $3)
         """,
         invite_id,
         sonolus_id,

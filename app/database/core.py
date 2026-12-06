@@ -12,7 +12,7 @@ from app.settings import DatabaseConfig
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 Connection = asyncpg.Connection | PoolConnectionProxy
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # what the innermost transaction runs once it commits, None outside one
 _after_commit: ContextVar[list[Callable[[], None]] | None] = ContextVar(

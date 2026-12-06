@@ -46,14 +46,15 @@ images:
 charts:
   page_size: 10
   random_count: 5
+  random_pool_size: 20  # random charts each worker keeps for 5 seconds; blocked owners are filtered out of it
   upload_cooldown_seconds: 60  # 1 minute between uploads
   deletion_grace_days: 14  # soft-deleted charts and accounts are purged after this
-  recent_opened_levels_kept: 200  # opened chart ratings remembered for promotion targeting
   profile_top_charts: 5
   min_public_chart_seconds: 15  # public charts need their last note at least this many seconds in
   long_chart_seconds: 180  # charts with their last note later than this get the long tag
   short_chart_seconds: 60  # charts with their last note earlier than this get the short tag
-  invite_expiry_days: 7  # collaboration invites stop working this long after they're sent
+  invite_expiry_days: 7  # collaboration invites and ownership offers stop working this long after they're sent
+  max_collaborators: 10  # collaborators plus pending invites per chart
   spotlight_nominations: 5  # staff nominations that make a chart a Spotlight Chart, or remove it; changing it leaves current Spotlight Charts as they are
 
 audio:
@@ -92,6 +93,64 @@ comments:
 
 notifications:
   page_size: 10
+  social_read_days: 30  # follower, release and comment notifications are deleted this long after being read
+  social_unread_days: 90  # ... or this long after being sent when never read
+  release_delay_seconds: 60  # followers hear about a publish or schedule this long after the last change (plus up to one worker cycle), so a quick undo cancels it
+
+social:
+  page_size: 20  # followers, following and blocked accounts per page
+  max_following: 500
+  max_blocks: 500
+
+interests:  # starting values, tuned on real data
+  half_life_actions: 300  # an interest counts half after this much newer activity; inactive accounts keep their interests
+  weights:  # each action adds this much to the interests it touches and to the account's activity clock
+    open: 1  # level and difficulty only
+    like: 4
+    replay: 3
+    comment: 2
+    search: 0.5  # spread over the searched tags, levels and difficulty
+    preview: 0.5  # website, after preview_min_seconds of listening
+    dwell: 1  # website, after dwell_min_seconds on a chart page
+    open_in_sonolus: 2  # website
+    download: 2  # website
+    tag_click: 1
+    own_chart: 3  # tags, level and difficulty an account gives its own chart
+  preview_min_seconds: 10
+  dwell_min_seconds: 30
+  search_repeat_seconds: 600  # an identical search counts once per account in this window
+  max_level_span: 40  # level ranges wider than this say nothing about any one level
+  skill_min_speed: 1.0  # records played slower don't count for skill
+  skill_min_clears: 3  # skill is the highest level with this many different charts cleared at it or harder
+  max_activity_events: 50  # website events per request
+  max_history_charts: 50  # logged-out website history sent to recommendations
+  max_history_searches: 20
+  shown: 10  # strongest interests per kind on the interests page
+
+recommendations:  # starting values, tuned on real data
+  related_stored: 20
+  related_shown: 10
+  related_min_shared_users: 2
+  related_recent_per_user: 50  # latest liked, played or commented charts per account
+  related_like_weight: 3
+  related_replay_weight: 2
+  related_comment_weight: 1
+  related_shrinkage: 20  # charts sharing only a few accounts count less, so chance overlaps don't outrank real ones
+  related_interval_minutes: 60
+  related_full_days: 7  # an update older than this rebuilds every chart instead of only charts with new activity
+  site_shares_hours: 24  # site-wide tag and staff tier shares
+  related_content_weight: 0.01  # charts alike in tags, level and difficulty fill up thin related lists below engagement matches
+  max_per_charter: 3
+  for_you_count: 20
+  for_you_candidates: 300
+  for_you_recent_days: 90
+  for_you_collaborative_weight: 1.0  # related to recently engaged charts
+  for_you_preference_weight: 0.05  # fits the interests, per point of fit (about 0 to 4)
+  for_you_followed_weight: 0.25  # by a followed account
+  for_you_popularity_weight: 0.1  # time-decayed likes
+  for_you_freshness_weight: 0.025
+  for_you_freshness_days: 90  # freshness falls to about a third after this many days
+  follow_suggestions: 10
 
 leaderboards:
   page_size: 10
@@ -130,8 +189,8 @@ promotions:
   guest_show_chance: 0.6  # 60% for anonymous viewers
   high_click_rate: 0.25  # click rate that reaches max_show_chance
   confidence_views: 20  # ad views before a user's own click rate fully decides
-  min_opens_for_range: 50  # opened levels before a preferred rating range is assumed
-  max_range_sigma: 10.0  # opens spread wider than this imply no preferred range
+  min_level_weight_for_range: 10  # level interest weight before a preferred rating range is assumed, about 3 likes or 10 opens
+  max_range_sigma: 10.0  # level interests spread wider than this imply no preferred range
   min_range_sigma: 4.0
   below_range_sigma_factor: 1.2  # promotions below the range are punished slightly less
   frequency_half_at: 5  # times shown to one user before the weight halves

@@ -12,11 +12,17 @@ from app.database import accounts as accounts_db
 from app.database import collaborators as collaborators_db
 from app.database import comments as comments_db
 from app.database import leaderboards as leaderboards_db
+from app.database import notifications as notifications_db
+from app.database import ownership as ownership_db
 from app.database import permissions as permissions_db
+from app.database import social as social_db
+from app.database.comments import CommentRow
+from app.database.core import Connection
 from app.database.leaderboards import LeaderboardType
 from app.errors import bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
-from app.services import account_tags, notify, staff_log
+from app.notifications import CHART_TEMPLATES
+from app.services import account_tags, interests, notify, staff_log
 from app.services.chart_access import ChartAccess, load_chart
 
 router = APIRouter(prefix="/v1/charts/{chart_id}", tags=["chart social"])
@@ -27,9 +33,43 @@ class CommentBody(schemas.Schema):
 
     Attributes:
         content: Comment text.
+        reply_to: Comment of the same chart it answers.
     """
 
     content: str = Field(min_length=1)
+    reply_to: int | None = Field(default=None, ge=1, le=2147483647)
+
+
+class ChartNotificationChange(schemas.Schema):
+    """Per-chart notification changes; templates left out keep their setting.
+
+    Attributes:
+        notifications: Template to whether it's sent for this chart.
+    """
+
+    notifications: dict[str, bool]
+
+
+async def comment_context(
+    connection: Connection, rows: list[CommentRow], viewer_id: str | None
+) -> present.CommentContext:
+    """Load the quotes, reply counts and viewer's blocks a list of comments shows.
+
+    Args:
+        connection: Database connection.
+        rows: The comments.
+        viewer_id: Viewer account id.
+
+    Returns:
+        present.CommentContext: The extras.
+    """
+    return present.CommentContext(
+        quotes=await comments_db.get_comments(
+            connection, [row.reply_to_id for row in rows if row.reply_to_id is not None]
+        ),
+        reply_counts=await comments_db.reply_counts(connection, [row.id for row in rows]),
+        blocked=set(await social_db.blocked_ids(connection, viewer_id)),
+    )
 
 
 class InviteBody(schemas.Schema):
@@ -60,14 +100,18 @@ async def list_comments(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth())],
     page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    reply_to: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
 ) -> schemas.CommentPage:
     """List a chart's comments, newest first.
+
+    Comments by accounts the viewer blocked are listed too, flagged so clients collapse them.
 
     Args:
         chart_id: Chart id.
         context: App context.
         principal: The caller.
         page: Zero-based page.
+        reply_to: Only the comments answering this one.
 
     Returns:
         schemas.CommentPage: The page.
@@ -76,20 +120,61 @@ async def list_comments(
     can_moderate = principal.has_permission("comment.delete")
     async with context.database.connection() as connection:
         await load_chart(connection, principal, chart_id)
-        rows, total = await comments_db.list_comments(connection, chart_id, page, page_size)
+        rows, total = await comments_db.list_comments(
+            connection, chart_id, page, page_size, reply_to
+        )
         commenters = [row.commenter for row in rows if row.commenter]
         accounts = await accounts_db.get_accounts(connection, commenters)
         tags = await account_tags.load(connection, commenters, context.storage)
+        extra = await comment_context(connection, rows, principal.sonolus_id)
     return schemas.CommentPage(
         items=[
             present.comment(
-                row, principal.sonolus_id, can_moderate, accounts, tags, context.storage
+                row, principal.sonolus_id, can_moderate, accounts, tags, context.storage, extra
             )
             for row in rows
         ],
         page=page,
         page_count=present.page_count(total, page_size),
         can_moderate=can_moderate,
+    )
+
+
+@router.get("/comments/{comment_id}", response_model=schemas.CommentLocation)
+async def get_comment(
+    chart_id: str,
+    comment_id: Annotated[int, Path(ge=1, le=2147483647)],
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+) -> schemas.CommentLocation:
+    """Return a comment and the page of the comment list it's on, to jump to a quoted comment.
+
+    Args:
+        chart_id: Chart id.
+        comment_id: Comment id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.CommentLocation: The comment and its page.
+    """
+    page_size = context.constants.comments.page_size
+    can_moderate = principal.has_permission("comment.delete")
+    async with context.database.connection() as connection:
+        await load_chart(connection, principal, chart_id)
+        position = await comments_db.comment_position(connection, chart_id, comment_id)
+        row = await comments_db.get_comment(connection, chart_id, comment_id)
+        if position is None or row is None:
+            raise not_found("error.comment.not_found")
+        commenters = [row.commenter] if row.commenter else []
+        accounts = await accounts_db.get_accounts(connection, commenters)
+        tags = await account_tags.load(connection, commenters, context.storage)
+        extra = await comment_context(connection, [row], principal.sonolus_id)
+    return schemas.CommentLocation(
+        comment=present.comment(
+            row, principal.sonolus_id, can_moderate, accounts, tags, context.storage, extra
+        ),
+        page=position // page_size,
     )
 
 
@@ -102,7 +187,10 @@ async def post_comment(
         Principal, Depends(auth(account=True, scope="comment:write", banned=False))
     ],
 ) -> schemas.Comment:
-    """Post a comment on a chart.
+    """Post a comment on a chart, optionally answering another comment of it.
+
+    The owner and credited collaborators hear about it, and the answered comment's author gets a
+    reply notification instead.
 
     Args:
         chart_id: Chart id.
@@ -117,14 +205,36 @@ async def post_comment(
     limit = context.constants.text.max_lengths["comment"]
     if len(body.content) > limit:
         raise bad_request("error.text.too_long", field="content", limit=limit)
-    async with context.database.connection() as connection:
+    async with context.database.transaction() as connection:
         access = await load_chart(connection, principal, chart_id)
+        if await social_db.is_blocked(connection, access.chart.author, account.sonolus_id):
+            raise forbidden("error.comment.blocked")
+        replied: CommentRow | None = None
+        if body.reply_to is not None:
+            replied = await comments_db.get_comment(connection, chart_id, body.reply_to)
+            if replied is None or replied.deleted_at is not None:
+                raise not_found("error.comment.not_found")
+            if replied.commenter and await social_db.is_blocked(
+                connection, replied.commenter, account.sonolus_id
+            ):
+                raise forbidden("error.comment.blocked")
         row = await comments_db.create_comment(
-            connection, chart_id, account.sonolus_id, body.content
+            connection, chart_id, account.sonolus_id, body.content, body.reply_to
         )
+        if row is None:
+            raise not_found("error.chart.not_found")
+        await notify.new_comment(connection, access.chart, row, account, replied)
+        if (
+            interests.tracked_account(principal) is not None
+            and not access.chart.hidden
+            and not await comments_db.commented_before(
+                connection, chart_id, account.sonolus_id, row.id
+            )
+        ):
+            await interests.record_chart(
+                connection, account.sonolus_id, access.chart, "comment", context.constants.interests
+            )
         tags = await account_tags.load(connection, [account.sonolus_id], context.storage)
-    if row is None:
-        raise not_found("error.chart.not_found")
     context.discord.new_comment(
         present.discord_chart(access.chart, context.storage),
         f"{account.sonolus_username}#{account.sonolus_handle}",
@@ -137,6 +247,7 @@ async def post_comment(
         {account.sonolus_id: account},
         tags,
         context.storage,
+        present.CommentContext(quotes={replied.id: replied} if replied else {}),
     )
 
 
@@ -421,18 +532,7 @@ async def list_collaborators(
             )
             for row in rows
         ],
-        invites=[
-            schemas.CollaboratorInvite(
-                id=invite.id,
-                chart_id=invite.chart_id,
-                chart_title=invite.chart_title,
-                account_id=invite.sonolus_id,
-                permissions=invite.permissions,
-                invited_by=invite.invited_by,
-                created_at=invite.created_at,
-            )
-            for invite in invites
-        ],
+        invites=[present.collaborator_invite(invite, context.storage) for invite in invites],
     )
 
 
@@ -473,8 +573,22 @@ async def invite_collaborator(
             raise not_found("error.account.not_found")
         if invitee.banned:
             raise conflict("error.collaboration.account_banned")
-        if not (await settings_db.get_settings(connection, body.account_id)).collaboration_invites:
+        if (
+            not (await settings_db.get_settings(connection, body.account_id)).collaboration_invites
+            or await social_db.blocked_either_way(connection, account.sonolus_id, body.account_id)
+            or await social_db.is_blocked(connection, body.account_id, access.chart.author)
+        ):
             raise forbidden("error.collaboration.invites_disabled")
+        if (
+            await collaborators_db.count_members(
+                connection,
+                chart_id,
+                context.constants.charts.invite_expiry_days,
+                body.account_id,
+            )
+            >= context.constants.charts.max_collaborators
+        ):
+            raise conflict("error.collaboration.limit")
         invite_id, created, expires_at = await collaborators_db.create_invite(
             connection,
             chart_id,
@@ -492,6 +606,7 @@ async def invite_collaborator(
                 {
                     "chart": access.chart.title,
                     "chart_id": chart_id,
+                    "invite_id": str(invite_id),
                     "inviter": f"{account.sonolus_username}#{account.sonolus_handle}",
                     "expires_at": expires_at.isoformat(),
                 },
@@ -500,15 +615,7 @@ async def invite_collaborator(
             connection, chart_id, context.constants.charts.invite_expiry_days
         )
     invite = next(item for item in invites if item.id == invite_id)
-    return schemas.CollaboratorInvite(
-        id=invite.id,
-        chart_id=invite.chart_id,
-        chart_title=invite.chart_title,
-        account_id=invite.sonolus_id,
-        permissions=invite.permissions,
-        invited_by=invite.invited_by,
-        created_at=invite.created_at,
-    )
+    return present.collaborator_invite(invite, context.storage)
 
 
 @router.patch("/collaborators/{account_id}", status_code=204)
@@ -543,6 +650,18 @@ async def update_collaborator(
         if not access.is_owner and "manage" in target.permissions:
             raise forbidden("error.collaboration.cannot_manage_manager")
         await collaborators_db.set_permissions(connection, chart_id, account_id, permissions)
+        if sorted(set(permissions)) != sorted(target.permissions):
+            await notify.send(
+                connection,
+                principal.sonolus_id,
+                account_id,
+                "collaboration_permissions",
+                {
+                    "chart": access.chart.title,
+                    "chart_id": chart_id,
+                    "permissions": sorted(set(permissions)),
+                },
+            )
     return Response(status_code=204)
 
 
@@ -578,4 +697,71 @@ async def remove_collaborator(
         cancelled = await collaborators_db.cancel_invite(connection, chart_id, account_id)
         if not removed and not cancelled:
             raise not_found("error.collaboration.not_member")
+        if removed:
+            await ownership_db.drop_offers_between(connection, chart_id, account_id)
+        if removed and not leaving:
+            await notify.send(
+                connection,
+                account.sonolus_id,
+                account_id,
+                "collaboration_removed",
+                {"chart": access.chart.title, "chart_id": chart_id},
+            )
     return Response(status_code=204)
+
+
+@router.get("/notification-settings", response_model=schemas.ChartNotificationSettings)
+async def get_notification_settings(
+    chart_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:read"))],
+) -> schemas.ChartNotificationSettings:
+    """Return which notifications about a chart the caller gets.
+
+    Args:
+        chart_id: Chart id.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.ChartNotificationSettings: Every template that can be muted per chart.
+    """
+    account = principal.require_account()
+    async with context.database.connection() as connection:
+        await load_chart(connection, principal, chart_id)
+        muted = await notifications_db.chart_mutes(connection, account.sonolus_id, chart_id)
+    return schemas.ChartNotificationSettings(
+        notifications={template: template not in muted for template in sorted(CHART_TEMPLATES)}
+    )
+
+
+@router.patch("/notification-settings", response_model=schemas.ChartNotificationSettings)
+async def set_notification_settings(
+    chart_id: str,
+    body: ChartNotificationChange,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+) -> schemas.ChartNotificationSettings:
+    """Mute or unmute notifications about a chart.
+
+    Args:
+        chart_id: Chart id.
+        body: Templates to change.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.ChartNotificationSettings: The settings after the change.
+    """
+    account = principal.require_account()
+    if not set(body.notifications) <= CHART_TEMPLATES:
+        raise bad_request("error.settings.unknown_notification")
+    async with context.database.transaction() as connection:
+        await load_chart(connection, principal, chart_id)
+        await notifications_db.set_chart_mutes(
+            connection, account.sonolus_id, chart_id, body.notifications
+        )
+        muted = await notifications_db.chart_mutes(connection, account.sonolus_id, chart_id)
+    return schemas.ChartNotificationSettings(
+        notifications={template: template not in muted for template in sorted(CHART_TEMPLATES)}
+    )

@@ -41,12 +41,16 @@ async def purge_account(
     """
     async with context.database.transaction() as connection:
         banned = False
-        if grace_days is not None:
+        if grace_days is None:
+            await accounts_db.lock_account(connection, sonolus_id)
+        else:
             due_banned = await accounts_db.lock_due_account(connection, sonolus_id, grace_days)
             if due_banned is None:
                 return False
             banned = due_banned
-        replay_prefixes = await accounts_db.get_replay_prefixes(connection, sonolus_id)
+        foreign_prefixes = await accounts_db.get_replay_prefixes(connection, sonolus_id)
+        handed_over = await accounts_db.get_handed_over_charts(connection, sonolus_id)
+        foreign_prefixes += await accounts_db.get_received_chart_prefixes(connection, sonolus_id)
         if banned:
             await accounts_db.tombstone_account(connection, sonolus_id)
             purged = True
@@ -54,8 +58,10 @@ async def purge_account(
             purged = await accounts_db.delete_account(connection, sonolus_id, grace_days)
     if not purged and grace_days is not None:
         return False
-    await context.storage.discard_prefix(f"{sonolus_id}/")
+    await context.storage.discard_prefix(
+        f"{sonolus_id}/", tuple(f"{sonolus_id}/{chart_id}/" for chart_id in handed_over)
+    )
     await context.storage.discard_prefix(resource_files.owner_prefix(sonolus_id))
-    for prefix in replay_prefixes:
+    for prefix in foreign_prefixes:
         await context.storage.discard_prefix(prefix)
     return purged

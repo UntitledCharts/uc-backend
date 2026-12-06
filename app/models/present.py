@@ -5,9 +5,11 @@ from app.badges import BADGES, automatic_badges, display_order, image_asset
 from app.database.accounts import AccountRow
 from app.database.badges import BadgeRow
 from app.database.charts import ChartRow
+from app.database.collaborators import InviteRow
 from app.database.comments import CommentRow
 from app.database.leaderboards import RecordRow
 from app.database.notifications import NotificationRow
+from app.database.ownership import OfferRow
 from app.database.resources import ResourceRow
 from app.database.reviews import ReviewRow, RevisionRow
 from app.database.visibility_changes import VisibilityChangeRow
@@ -144,6 +146,8 @@ def public_account(
         badges=badges,
         created_at=account.created_at,
         pending_deletion=account.deleted_at is not None,
+        followers=account.follower_count,
+        following=account.following_count,
     )
 
 
@@ -157,7 +161,66 @@ def chart_file_key(chart: ChartRow, file_hash: str) -> str:
     Returns:
         str: The key.
     """
-    return f"{chart.author}/{chart.id}/{file_hash}"
+    return f"{chart.storage_owner}/{chart.id}/{file_hash}"
+
+
+def collaborator_invite(invite: InviteRow, storage: Storage) -> schemas.CollaboratorInvite:
+    """Build a collaboration invite.
+
+    Args:
+        invite: Invite row.
+        storage: Storage client.
+
+    Returns:
+        schemas.CollaboratorInvite: The invite.
+    """
+    inviter = (
+        schemas.AccountSummary(
+            id=invite.invited_by, handle=invite.inviter_handle, username=invite.inviter_username
+        )
+        if invite.invited_by is not None
+        and invite.inviter_handle is not None
+        and invite.inviter_username is not None
+        else None
+    )
+    return schemas.CollaboratorInvite(
+        id=invite.id,
+        chart_id=invite.chart_id,
+        chart_title=invite.chart_title,
+        account_id=invite.sonolus_id,
+        permissions=invite.permissions,
+        inviter=inviter,
+        jacket=storage.public_url(
+            f"{invite.storage_owner}/{invite.chart_id}/{invite.jacket_file_hash}"
+        ),
+        created_at=invite.created_at,
+        expires_at=invite.expires_at,
+    )
+
+
+def ownership_offer(offer: OfferRow, storage: Storage) -> schemas.OwnershipOffer:
+    """Build an ownership offer.
+
+    Args:
+        offer: Offer row.
+        storage: Storage client.
+
+    Returns:
+        schemas.OwnershipOffer: The offer.
+    """
+    return schemas.OwnershipOffer(
+        chart_id=offer.chart_id,
+        chart_title=offer.chart_title,
+        jacket=storage.public_url(
+            f"{offer.storage_owner}/{offer.chart_id}/{offer.jacket_file_hash}"
+        ),
+        owner=schemas.AccountSummary(
+            id=offer.from_id, handle=offer.from_handle, username=offer.from_username
+        ),
+        account_id=offer.to_id,
+        created_at=offer.created_at,
+        expires_at=offer.expires_at,
+    )
 
 
 def _file(storage: Storage, chart: ChartRow, file_hash: str | None) -> schemas.FileRef | None:
@@ -240,6 +303,11 @@ def chart(
         owner=schemas.AccountSummary(
             id=row.author, handle=row.author_handle, username=row.author_username
         ),
+        credited=[
+            schemas.AccountSummary(id=item.id, handle=item.handle, username=item.username)
+            for item in row.credited
+        ],
+        chart_permissions=row.member_permissions,
         charter=row.charter,
         like_count=row.like_count,
         comment_count=row.comment_count,
@@ -327,6 +395,49 @@ def record(
     )
 
 
+@dataclass
+class CommentContext:
+    """What a comment list knows beyond the comments themselves.
+
+    Attributes:
+        quotes: Replied comments keyed by id.
+        reply_counts: Replies per comment id.
+        blocked: Accounts the viewer blocked.
+    """
+
+    quotes: dict[int, CommentRow] = field(default_factory=dict)
+    reply_counts: dict[int, int] = field(default_factory=dict)
+    blocked: set[str] = field(default_factory=set)
+
+
+def comment_quote(row: CommentRow, can_moderate: bool, blocked: set[str]) -> schemas.CommentQuote:
+    """Build the quote of a replied comment.
+
+    Args:
+        row: The replied comment.
+        can_moderate: Whether the viewer may see deleted comments.
+        blocked: Accounts the viewer blocked.
+
+    Returns:
+        schemas.CommentQuote: The quote.
+    """
+    deleted = row.deleted_at is not None
+    author = (
+        schemas.AccountSummary(
+            id=row.commenter, handle=row.commenter_handle, username=row.commenter_username
+        )
+        if row.commenter and row.commenter_handle is not None and row.commenter_username
+        else None
+    )
+    return schemas.CommentQuote(
+        id=row.id,
+        author=author,
+        content=row.content if (not deleted or can_moderate) else None,
+        deleted=deleted,
+        blocked=row.commenter in blocked if row.commenter else False,
+    )
+
+
 def comment(
     row: CommentRow,
     viewer_id: str | None,
@@ -334,6 +445,7 @@ def comment(
     accounts: dict[str, AccountRow],
     tags: AccountTags,
     storage: Storage,
+    extra: CommentContext | None = None,
 ) -> schemas.Comment:
     """Build a comment, hiding deleted text from non-moderators.
 
@@ -344,12 +456,15 @@ def comment(
         accounts: Commenting accounts keyed by id.
         tags: Staff permissions and badges keyed by account id.
         storage: Storage client.
+        extra: Quotes, reply counts and blocks, None for none.
 
     Returns:
         schemas.Comment: The comment.
     """
+    extra = extra or CommentContext()
     deleted = row.deleted_at is not None
     author = accounts.get(row.commenter) if row.commenter else None
+    quoted = extra.quotes.get(row.reply_to_id) if row.reply_to_id is not None else None
     return schemas.Comment(
         id=row.id,
         chart_id=row.chart_id or "",
@@ -357,6 +472,9 @@ def comment(
         content=row.content if (not deleted or can_moderate) else None,
         deleted=deleted,
         is_own=viewer_id is not None and viewer_id == row.commenter,
+        blocked=row.commenter in extra.blocked if row.commenter else False,
+        reply_to=comment_quote(quoted, can_moderate, extra.blocked) if quoted else None,
+        reply_count=extra.reply_counts.get(row.id, 0),
         created_at=row.created_at,
         deleted_at=row.deleted_at,
     )

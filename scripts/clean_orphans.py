@@ -59,7 +59,6 @@ class References:
         record_count: Leaderboard rows scanned.
         account_count: Account rows scanned.
         resource_count: Resource rows scanned.
-        ownerless_charts: Chart rows without an owner, whose files can't be addressed.
         newest_write: Latest chart, record or account write, None for an empty database.
     """
 
@@ -72,7 +71,6 @@ class References:
     record_count: int = 0
     account_count: int = 0
     resource_count: int = 0
-    ownerless_charts: int = 0
     newest_write: datetime | None = None
 
 
@@ -186,10 +184,10 @@ async def scan_database(config: Config) -> References:
                 return await connection.fetch(sql)
 
         chart_rows, record_rows, account_rows, resource_rows, newest_rows = await asyncio.gather(
-            query(f"SELECT author, id, {', '.join(charts_db.FILE_COLUMNS)} FROM charts"),
+            query(f"SELECT storage_owner, id, {', '.join(charts_db.FILE_COLUMNS)} FROM charts"),
             query(
                 """
-                SELECT c.author, l.chart_id, l.submitter, l.replay_data_hash, l.replay_config_hash
+                SELECT c.storage_owner, l.chart_id, l.submitter, l.replay_data_hash, l.replay_config_hash
                 FROM leaderboards l JOIN charts c ON c.id = l.chart_id
                 """
             ),
@@ -219,18 +217,15 @@ async def scan_database(config: Config) -> References:
         newest_write=newest_rows[0]["newest"],
     )
     for row in chart_rows:
-        owner, chart_id = row["author"], row["id"]
-        if owner is None:
-            references.ownerless_charts += 1
-            continue
+        owner, chart_id = row["storage_owner"], row["id"]
         references.charts.add((owner, chart_id))
         for column in charts_db.FILE_COLUMNS:
             if row[column]:
                 references.keys.add(f"{owner}/{chart_id}/{row[column]}")
     for row in record_rows:
-        if row["author"] is None or row["submitter"] is None:
+        if row["submitter"] is None:
             continue
-        prefix = f"{row['author']}/{row['chart_id']}/replays/{row['submitter']}/"
+        prefix = f"{row['storage_owner']}/{row['chart_id']}/replays/{row['submitter']}/"
         references.keys.add(prefix + row["replay_data_hash"])
         references.keys.add(prefix + row["replay_config_hash"])
     for row in account_rows:
@@ -362,8 +357,6 @@ def print_references(references: References) -> None:
         f"{references.account_count} accounts, {references.resource_count} resources "
         f"-> {len(references.keys)} referenced keys"
     )
-    if references.ownerless_charts:
-        print(f"  {references.ownerless_charts} chart row(s) have no owner and were ignored")
 
 
 async def delete_orphans(storage: ScanStorage, keys: list[str]) -> int:

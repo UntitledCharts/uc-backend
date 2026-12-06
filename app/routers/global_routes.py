@@ -13,7 +13,7 @@ from app.database import leaderboards as leaderboards_db
 from app.database import promotions as promotions_db
 from app.errors import not_found
 from app.models import present, schemas
-from app.services import account_tags, promotion_targeting
+from app.services import account_tags, interests, promotion_targeting
 from app.services.chart_access import check_chart_id, listable
 from app.services.client_ip import client_ip
 
@@ -208,7 +208,16 @@ async def serve_promotion(
             if account
             else {}
         )
-    chosen = promotion_targeting.choose_promotion(account, active, shown, constants)
+        profile = (
+            await interests.load_profile(
+                connection, account.sonolus_id, context.constants.interests
+            )
+            if account
+            else None
+        )
+    chosen = promotion_targeting.choose_promotion(
+        account, interests.level_weights(profile), active, shown, constants
+    )
     if chosen is None:
         return schemas.PromotionServe()
     key = viewer_key(context, principal, request)

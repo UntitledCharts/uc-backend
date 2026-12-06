@@ -1,21 +1,24 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
 from app.context import AppContext
 from app.database import accounts as accounts_db
 from app.database import charts as charts_db
 from app.database import login_requests as login_requests_db
+from app.database import notifications as notifications_db
 from app.database import oauth as oauth_db
 from app.database import promotions as promotions_db
 from app.database import sessions as sessions_db
 from app.models import present
-from app.services import og_cache, purge
+from app.services import notify, og_cache, purge, recommendations
 
 logger = logging.getLogger("uc.backend.worker")
 
 ADVISORY_LOCK_KEY = 0x5543_5752
+SLOW_LOCK_KEY = 0x5543_5753
 PURGE_BATCH = 100
 
 _last_og_sweep = 0.0
@@ -46,6 +49,29 @@ async def publish_scheduled(context: AppContext) -> None:
         )
         if first:
             context.discord.first_publish(chart_summary)
+
+
+async def send_release_notices(context: AppContext) -> None:
+    """Tell followers about charts that came out or were scheduled, once the undo wait is over.
+
+    Args:
+        context: App context.
+    """
+    async with context.database.connection() as connection:
+        due = await charts_db.list_due_release_notices(
+            connection, context.config.worker.cleanup_batch_size
+        )
+    for chart_id in due:
+        try:
+            async with context.database.transaction() as connection:
+                notice = await charts_db.claim_release_notice(connection, chart_id)
+                if notice is None:
+                    continue
+                chart = await charts_db.get_chart(connection, chart_id)
+                if chart is not None:
+                    await notify.followed_release(connection, chart, notice.publish_at)
+        except Exception:
+            logger.exception("failed to notify followers of chart %s", chart_id)
 
 
 async def purge_expired(context: AppContext) -> None:
@@ -84,6 +110,12 @@ async def clean_up(context: AppContext) -> None:
         await oauth_db.delete_expired_codes(connection, batch)
         await oauth_db.delete_expired_tokens(connection, batch)
         await promotions_db.expire_stale_rows(connection, window, batch)
+        await notifications_db.delete_expired_social(
+            connection,
+            context.constants.notifications.social_read_days,
+            context.constants.notifications.social_unread_days,
+            batch,
+        )
 
 
 async def delete_stale_og_images(context: AppContext) -> None:
@@ -104,39 +136,63 @@ async def delete_stale_og_images(context: AppContext) -> None:
         await context.storage.discard_keys(stale)
 
 
-async def run_cycle(context: AppContext) -> None:
-    """Run one worker cycle if no other worker holds the lock.
+Step = Callable[[AppContext], Awaitable[None]]
+STEPS: tuple[Step, ...] = (
+    publish_scheduled,
+    send_release_notices,
+    purge_expired,
+    clean_up,
+    delete_stale_og_images,
+)
+SLOW_STEPS: tuple[Step, ...] = (
+    recommendations.refresh_site_shares,
+    recommendations.refresh_related,
+)
+
+
+async def run_cycle(context: AppContext, lock_key: int, steps: tuple[Step, ...]) -> None:
+    """Run one worker cycle if no other worker holds its lock.
 
     Args:
         context: App context.
+        lock_key: Advisory lock of the cycle.
+        steps: Steps to run.
     """
     async with context.database.connection() as lock_connection:
-        if not await lock_connection.fetchval("SELECT pg_try_advisory_lock($1)", ADVISORY_LOCK_KEY):
+        if not await lock_connection.fetchval("SELECT pg_try_advisory_lock($1)", lock_key):
             return
         try:
-            for step in (
-                publish_scheduled,
-                purge_expired,
-                clean_up,
-                delete_stale_og_images,
-            ):
+            for step in steps:
                 try:
                     await step(context)
                 except Exception:
                     logger.exception("worker step %s failed", step.__name__)
         finally:
-            await lock_connection.fetchval("SELECT pg_advisory_unlock($1)", ADVISORY_LOCK_KEY)
+            await lock_connection.fetchval("SELECT pg_advisory_unlock($1)", lock_key)
+
+
+async def _loop(context: AppContext, lock_key: int, steps: tuple[Step, ...]) -> None:
+    """Run one kind of worker cycle forever.
+
+    Args:
+        context: App context.
+        lock_key: Advisory lock of the cycle.
+        steps: Steps to run.
+    """
+    while True:
+        try:
+            await run_cycle(context, lock_key, steps)
+        except Exception:
+            logger.exception("worker cycle failed")
+        await asyncio.sleep(context.config.worker.interval_seconds)
 
 
 async def worker_loop(context: AppContext) -> None:
-    """Run worker cycles forever.
+    """Run worker cycles forever, the slow recommendation jobs apart so they never hold up the rest.
 
     Args:
         context: App context.
     """
-    while True:
-        try:
-            await run_cycle(context)
-        except Exception:
-            logger.exception("worker cycle failed")
-        await asyncio.sleep(context.config.worker.interval_seconds)
+    await asyncio.gather(
+        _loop(context, ADVISORY_LOCK_KEY, STEPS), _loop(context, SLOW_LOCK_KEY, SLOW_STEPS)
+    )
