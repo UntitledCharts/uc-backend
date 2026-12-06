@@ -131,7 +131,8 @@ async def nominate_spotlight(
         await staff_log.record(
             context, connection, principal, "spotlight_nominate", "chart", chart_id, None, None
         )
-        if await spotlight_db.count_nominations(connection, chart_id, False) >= needed:
+        nominations = await spotlight_db.count_nominations(connection, chart_id, False)
+        if nominations >= needed:
             await charts_db.set_chart_tier(connection, chart_id, charts_db.SPOTLIGHT_TIER)
             await staff_log.record(
                 context,
@@ -152,6 +153,8 @@ async def nominate_spotlight(
                     {"chart": access.chart.title, "chart_id": chart_id},
                 )
             became = True
+    if nominations == 1:
+        context.discord.nomination(present.discord_chart(access.chart, context.storage), False)
     if became:
         context.discord.spotlight(present.discord_chart(access.chart, context.storage))
     return Response(status_code=204)
@@ -223,7 +226,8 @@ async def nominate_removal(
             None,
             None,
         )
-        if await spotlight_db.count_nominations(connection, chart_id, True) >= needed:
+        nominations = await spotlight_db.count_nominations(connection, chart_id, True)
+        if nominations >= needed:
             await charts_db.set_chart_tier(connection, chart_id, charts_db.STAFF_PICK_TIER)
             await spotlight_db.clear_nominations(connection, chart_id)
             await staff_log.record(
@@ -236,6 +240,8 @@ async def nominate_removal(
                 str(tier),
                 str(charts_db.STAFF_PICK_TIER),
             )
+    if nominations == 1:
+        context.discord.nomination(present.discord_chart(access.chart, context.storage), True)
     return Response(status_code=204)
 
 

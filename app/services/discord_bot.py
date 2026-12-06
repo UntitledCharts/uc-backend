@@ -32,7 +32,11 @@ Channel = Literal[
     "reviews",
     "reports",
     "spotlights",
+    "nominations",
 ]
+
+# discord's limit for a thread name
+THREAD_NAME_LENGTH = 100
 
 
 REVIEW_TITLES = {
@@ -176,17 +180,17 @@ class DiscordBot:
         """
         return getattr(self.config.channels, channel).strip()
 
-    async def _send(self, channel_id: str, embeds: list[dict[str, Any]]) -> None:
-        """Post a message, logging instead of raising on failure.
+    async def _send(self, path: str, payload: dict[str, Any]) -> None:
+        """Make a bot request, logging instead of raising on failure.
 
         Args:
-            channel_id: Target channel id.
-            embeds: Message embeds.
+            path: API path below the base URL.
+            payload: JSON body.
         """
         try:
             async with self.http.post(
-                f"{API_BASE}/channels/{channel_id}/messages",
-                json={"embeds": embeds, "allowed_mentions": {"parse": []}},
+                f"{API_BASE}{path}",
+                json=payload,
                 headers={"Authorization": f"Bot {self.config.bot_token}"},
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as response:
@@ -199,19 +203,29 @@ class DiscordBot:
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             logger.warning("discord post failed: %r", error)
 
+    def _queue(self, channel: Channel, endpoint: str, payload: dict[str, Any]) -> None:
+        """Queue a request in the background; skipped when the bot or channel isn't configured.
+
+        Args:
+            channel: Event channel name.
+            endpoint: Channel endpoint, "messages" or "threads".
+            payload: JSON body.
+        """
+        channel_id = self._channel_id(channel)
+        if not self.config.bot_token.strip() or not channel_id:
+            return
+        task = asyncio.create_task(self._send(f"/channels/{channel_id}/{endpoint}", payload))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
     def post(self, channel: Channel, embeds: list[dict[str, Any]]) -> None:
-        """Queue a message in the background; skipped when the bot or channel isn't configured.
+        """Queue a message in the background.
 
         Args:
             channel: Event channel name.
             embeds: Message embeds.
         """
-        channel_id = self._channel_id(channel)
-        if not self.config.bot_token.strip() or not channel_id:
-            return
-        task = asyncio.create_task(self._send(channel_id, embeds))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._queue(channel, "messages", {"embeds": embeds, "allowed_mentions": {"parse": []}})
 
     async def drain(self) -> None:
         """Wait for queued messages before shutdown."""
@@ -530,6 +544,28 @@ class DiscordBot:
                     timestamp=True,
                 ),
             ],
+        )
+
+    def nomination(self, chart: ChartSummary, removal: bool) -> None:
+        """Open a forum post for a chart's first Spotlight or removal nomination.
+
+        Args:
+            chart: The nominated chart.
+            removal: Whether it's a removal nomination.
+        """
+        name = f"{'[REMOVAL NOMINATION]' if removal else '[NOMINATION]'} {chart.title}"
+        if len(name) > THREAD_NAME_LENGTH:
+            name = name[: THREAD_NAME_LENGTH - 3] + "..."
+        self._queue(
+            "nominations",
+            "threads",
+            {
+                "name": name,
+                "message": {
+                    "content": self.level_link(chart.chart_id),
+                    "allowed_mentions": {"parse": []},
+                },
+            },
         )
 
     def staff_action(

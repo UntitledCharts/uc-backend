@@ -142,6 +142,7 @@ class DiscordChannelsConfig(_Section):
         reviews: Channel for chart reviews.
         reports: Channel for new reports.
         spotlights: Channel for new Spotlight Charts.
+        nominations: Forum channel with a post per chart's first Spotlight or removal nomination.
     """
 
     staff_pick: str
@@ -153,6 +154,7 @@ class DiscordChannelsConfig(_Section):
     reviews: str
     reports: str
     spotlights: str
+    nominations: str
 
 
 class DiscordConfig(_Section):

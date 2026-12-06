@@ -54,7 +54,7 @@ charts:
   long_chart_seconds: 180  # charts with their last note later than this get the long tag
   short_chart_seconds: 60  # charts with their last note earlier than this get the short tag
   invite_expiry_days: 7  # collaboration invites stop working this long after they're sent
-  spotlight_nominations: 3  # staff nominations that make a chart a Spotlight Chart, or remove it; changing it leaves current Spotlight Charts as they are
+  spotlight_nominations: 5  # staff nominations that make a chart a Spotlight Chart, or remove it; changing it leaves current Spotlight Charts as they are
 
 audio:
   vbr_probe_seconds: 10  # seconds sampled to detect VBR mp3

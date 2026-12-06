@@ -51,6 +51,7 @@ discord:
     reviews: ""  # reviews added and removed from the review queue
     reports: ""  # new reports of charts, comments and replays
     spotlights: ""  # charts that became Spotlight Charts
+    nominations: ""  # forum channel: a post for each chart's first Spotlight or removal nomination
 
 connections:
   discord:
