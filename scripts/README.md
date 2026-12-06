@@ -51,7 +51,7 @@ New migration: add `migrations/NNNN_<slug>.sql`, update `schema.sql`, run `apply
 | `request_difficulty_reviews` | Send every public chart without a difficulty back to the review queue with a revision marked as needing review, logged as the admin key; reruns skip ones already sent back | `--apply` |
 | `regenerate_backgrounds` | Render the generated v1/v3 backgrounds again for every chart created before a cutoff (default 2026-11-30T06:51:50Z), once per distinct jacket, and delete the old files; re-runs skip charts listed in `scripts/dumps/regenerate_backgrounds.done` | `--apply`, `--before ISO`, `--workers N`, `--concurrency N`, `--progress PATH` |
 | `apply_automatic_tags` *constants* | Give every chart its automatic tags: long and short from its stored length, dynamic stages from its level data | `--apply`, `--concurrency N` |
-| `backfill_interests` *constants* | Give every account interests from its likes, replays, comments and own charts so far; run once right after migration 11 | `--apply` |
+| `backfill_interests` *constants* | Give every account interests from its likes, replays, comments and own charts so far; run with `--apply` once after migration 11 and before the new backend starts, so live activity is neither counted twice nor lost (a dry run changes nothing) | `--apply` |
 | `oauth_app` | Manage OAuth apps | `create`, `regenerate`, `redirect-uris`, `delete`, `list` |
 
 Shared helpers live in `_common.py`.

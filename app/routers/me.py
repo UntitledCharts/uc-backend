@@ -1031,8 +1031,7 @@ async def get_interests(
     async with context.database.connection() as connection:
         settings = await settings_db.get_settings(connection, account.sonolus_id)
         paused = bool(await permissions_db.get_permissions(connection, account.sonolus_id))
-        state = await interests_db.get_state(connection, account.sonolus_id)
-        rows = await interests_db.get_interests(connection, account.sonolus_id)
+        state, rows = await interests_db.get_profile(connection, account.sonolus_id)
         profile = interests.profile_from_rows(state, rows, constants.half_life_actions)
         prefs = interests.preferences(profile, await recommendations.site_shares(connection))
         charters = sorted(prefs.charters.items(), key=lambda item: -item[1])[: constants.shown]
@@ -1110,7 +1109,9 @@ async def merge_history(
     async with context.database.transaction() as connection:
         if not await interests_db.tracking_allowed(connection, account.sonolus_id, True):
             return Response(status_code=204)
-        for activity in await interests.history_activities(connection, constants, body):
+        for activity in await interests.history_activities(
+            connection, constants, context.constants.rating, body
+        ):
             await interests.record(connection, account.sonolus_id, activity, constants)
     return Response(status_code=204)
 

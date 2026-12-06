@@ -35,6 +35,25 @@ class BlockRow(BaseModel):
     created_at: datetime
 
 
+async def lock_pair(connection: Connection, first_id: str, second_id: str) -> None:
+    """Lock two accounts' rows in a fixed order until the transaction ends.
+
+    Follows and blocks between the two, and each account's limit checks, then run one at a time.
+
+    Args:
+        connection: Database connection inside a transaction.
+        first_id: One account id.
+        second_id: The other account id.
+    """
+    await connection.execute(
+        """
+        SELECT 1 FROM accounts WHERE sonolus_id = ANY($1::text[])
+        ORDER BY sonolus_id FOR NO KEY UPDATE
+        """,
+        [first_id, second_id],
+    )
+
+
 async def get_follow(
     connection: Connection, follower_id: str, followee_id: str
 ) -> FollowRow | None:

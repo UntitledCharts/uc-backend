@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from app.database.core import Connection, fetch_all, fetch_one, fetch_value
+from app.database.core import Connection, fetch_value
 from app.tags import AUTOMATIC_TAGS
 
 InterestKind = Literal["tag", "level", "difficulty", "charter", "tier"]
@@ -186,55 +186,62 @@ async def add_interests(
     )
 
 
-async def get_state(connection: Connection, sonolus_id: str) -> InterestStateRow | None:
-    """Fetch an account's tracking clocks.
+async def get_profile(
+    connection: Connection, sonolus_id: str
+) -> tuple[InterestStateRow | None, list[InterestRow]]:
+    """Fetch an account's tracking clocks and interests together, from one snapshot.
 
     Args:
         connection: Database connection.
         sonolus_id: Account id.
 
     Returns:
-        InterestStateRow | None: The clocks, or None before anything was recorded.
+        tuple[InterestStateRow | None, list[InterestRow]]: The clocks, None before anything was
+            recorded, and the interests with scores as last stored.
     """
-    return await fetch_one(
-        connection,
-        InterestStateRow,
+    records = await connection.fetch(
         """
-        SELECT sonolus_id, clock, seen, reviewed_seen, updated_at
-        FROM account_interest_state WHERE sonolus_id = $1
+        SELECT s.sonolus_id, s.clock AS state_clock, s.seen, s.reviewed_seen, s.updated_at,
+               i.kind, i.key, i.score, i.clock
+        FROM account_interest_state s
+        LEFT JOIN account_interests i ON i.sonolus_id = s.sonolus_id
+        WHERE s.sonolus_id = $1
         """,
         sonolus_id,
     )
-
-
-async def get_interests(connection: Connection, sonolus_id: str) -> list[InterestRow]:
-    """Fetch an account's interests.
-
-    Args:
-        connection: Database connection.
-        sonolus_id: Account id.
-
-    Returns:
-        list[InterestRow]: The interests, with scores as last stored.
-    """
-    return await fetch_all(
-        connection,
-        InterestRow,
-        "SELECT kind, key, score, clock FROM account_interests WHERE sonolus_id = $1",
-        sonolus_id,
+    if not records:
+        return None, []
+    first = records[0]
+    state = InterestStateRow(
+        sonolus_id=first["sonolus_id"],
+        clock=first["state_clock"],
+        seen=first["seen"],
+        reviewed_seen=first["reviewed_seen"],
+        updated_at=first["updated_at"],
     )
+    rows = [
+        InterestRow(
+            kind=record["kind"], key=record["key"], score=record["score"], clock=record["clock"]
+        )
+        for record in records
+        if record["kind"] is not None
+    ]
+    return state, rows
 
 
 async def wipe(connection: Connection, sonolus_id: str) -> None:
     """Delete everything tracked about an account's interests.
+
+    The clock row goes first: a recording already holding it finishes and is deleted with the
+    rest, and a later one waits and starts a fresh profile.
 
     Args:
         connection: Database connection.
         sonolus_id: Account id.
     """
     for statement in (
-        "DELETE FROM account_interests WHERE sonolus_id = $1",
         "DELETE FROM account_interest_state WHERE sonolus_id = $1",
+        "DELETE FROM account_interests WHERE sonolus_id = $1",
     ):
         await connection.execute(statement, sonolus_id)
 

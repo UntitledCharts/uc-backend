@@ -835,7 +835,7 @@ async def random_charts(
         key = (viewer_id, chart_tiers)
         fallback = _random_fallbacks.get(key)
         if fallback is not None and fallback[0] >= now:
-            rows = fallback[1]
+            rows = [row for row in fallback[1] if row.author not in hidden]
         else:
             rows = await _pick_random(connection, count, chart_tiers, hidden_owners)
             _random_fallbacks[key] = (now + RANDOM_CACHE_SECONDS, rows)
@@ -1186,7 +1186,7 @@ async def set_status(
             scheduled_publish = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.scheduled_publish END,
             notice = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.notice END,
             release_notice_due = CASE
-                WHEN NOT c.release_announced AND previous.status::text <> $2
+                WHEN NOT c.release_announced AND previous.status <> $2::chart_status
                     THEN CURRENT_TIMESTAMP + make_interval(secs => $3)
                 ELSE c.release_notice_due
             END

@@ -754,6 +754,7 @@ async def list_charts(
                 connection,
                 tracked_id,
                 context.constants.interests,
+                context.constants.rating,
                 filters.tag_query,
                 min_rating,
                 max_rating,
@@ -823,7 +824,9 @@ async def _for_you(
                 )
             followees = await social_db.followee_ids(connection, viewer_id)
         elif history is not None:
-            profile = await interests.history_profile(connection, constants.interests, history)
+            profile = await interests.history_profile(
+                connection, constants.interests, constants.rating, history
+            )
             seeds = list(
                 dict.fromkeys(
                     reversed(history.chart_ids[-constants.interests.max_history_charts :])

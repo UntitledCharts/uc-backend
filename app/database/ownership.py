@@ -160,7 +160,7 @@ async def cancel_offer(connection: Connection, chart_id: str) -> bool:
 async def take_offer(
     connection: Connection, chart_id: str, to_id: str, expiry_days: int
 ) -> OfferRow | None:
-    """Remove the offer of a chart made to an account, returning it unless it had expired.
+    """Remove a chart's live offer made to an account and return it, in one step.
 
     Args:
         connection: Database connection.
@@ -169,18 +169,27 @@ async def take_offer(
         expiry_days: Days an offer works for.
 
     Returns:
-        OfferRow | None: The offer, or None when there was none or it had expired.
+        OfferRow | None: The offer, or None when there was no live one.
     """
-    offer = await get_offer(connection, chart_id, expiry_days)
-    deleted = await fetch_value(
+    return await fetch_one(
         connection,
-        "DELETE FROM chart_ownership_offers WHERE chart_id = $1 AND to_id = $2 RETURNING true",
+        OfferRow,
+        f"""
+        WITH taken AS (
+            DELETE FROM chart_ownership_offers
+            WHERE chart_id = $1 AND to_id = $3
+              AND created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
+            RETURNING chart_id, from_id, to_id, created_at
+        )
+        SELECT {_columns("$2")}
+        FROM taken o
+        JOIN charts c ON c.id = o.chart_id
+        JOIN accounts fa ON fa.sonolus_id = o.from_id
+        """,
         chart_id,
+        expiry_days,
         to_id,
     )
-    if not deleted or offer is None or offer.to_id != to_id:
-        return None
-    return offer
 
 
 async def drop_offers_between(connection: Connection, chart_id: str, account_id: str) -> None:

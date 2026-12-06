@@ -12,6 +12,7 @@ from app.notifications import (
     TEMPLATE_SEVERITY,
     NotificationTemplate,
 )
+from app.services import chart_access
 
 
 def account_label(account: AccountRow) -> str:
@@ -81,8 +82,8 @@ async def new_comment(
 ) -> None:
     """Tell a chart's owner and credited collaborators about a comment, and its replied-to author.
 
-    The replied-to author only gets the reply notification. Both group while unread: one per
-    chart, one per replied comment.
+    The replied-to author only gets the reply notification, and only while they can still read the
+    chart. Both group while unread: one per chart, one per replied comment.
 
     Args:
         connection: Database connection.
@@ -100,6 +101,10 @@ async def new_comment(
     replied_author = (
         replied.commenter if replied is not None and replied.deleted_at is None else None
     )
+    if replied_author is not None and not await chart_access.account_can_read(
+        connection, chart, replied_author
+    ):
+        replied_author = None
     if replied is not None and replied_author is not None:
         await notifications_db.fan_out(
             connection,

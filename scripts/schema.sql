@@ -74,7 +74,10 @@ $$;
 CREATE FUNCTION track_elevation_periods() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
+DECLARE
+    target_id text := CASE WHEN TG_OP = 'INSERT' THEN NEW.sonolus_id ELSE OLD.sonolus_id END;
 BEGIN
+    PERFORM 1 FROM accounts WHERE sonolus_id = target_id FOR NO KEY UPDATE;
     IF TG_OP = 'INSERT' THEN
         INSERT INTO account_elevation_periods (sonolus_id, started_at)
         SELECT NEW.sonolus_id, CURRENT_TIMESTAMP

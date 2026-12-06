@@ -235,6 +235,7 @@ async def post_comment(
                 connection, account.sonolus_id, access.chart, "comment", context.constants.interests
             )
         tags = await account_tags.load(connection, [account.sonolus_id], context.storage)
+        extra = await comment_context(connection, [row], account.sonolus_id)
     context.discord.new_comment(
         present.discord_chart(access.chart, context.storage),
         f"{account.sonolus_username}#{account.sonolus_handle}",
@@ -247,7 +248,7 @@ async def post_comment(
         {account.sonolus_id: account},
         tags,
         context.storage,
-        present.CommentContext(quotes={replied.id: replied} if replied else {}),
+        extra,
     )
 
 
@@ -579,6 +580,7 @@ async def invite_collaborator(
             or await social_db.is_blocked(connection, body.account_id, access.chart.author)
         ):
             raise forbidden("error.collaboration.invites_disabled")
+        await collaborators_db.lock_chart_members(connection, chart_id)
         if (
             await collaborators_db.count_members(
                 connection,

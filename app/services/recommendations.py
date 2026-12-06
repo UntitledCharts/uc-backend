@@ -139,21 +139,28 @@ async def related(
         list[ChartRow]: Related charts, best first.
     """
     scores = await recommendations_db.related_scores(connection, [chart.id])
-    if len(scores) < constants.related_shown * 2:
+    scores.pop(chart.id, None)
+    hidden = set(hidden_owners)
+    rows = await charts_db.get_charts(connection, list(scores))
+    shown = {row.id: row for row in rows.values() if visible(row, hidden)}
+    if len(shown) < constants.related_shown * 2:
         similar = await recommendations_db.similar_charts(
             connection,
             chart.id,
             chart.tags,
             chart.rating,
             chart.difficulty,
+            hidden_owners,
             constants.related_shown * 3,
         )
-        for chart_id, score in similar.items():
-            scores.setdefault(chart_id, constants.related_content_weight * score)
-    scores.pop(chart.id, None)
-    rows = await charts_db.get_charts(connection, list(scores))
-    hidden = set(hidden_owners)
-    scored = [(scores[row.id], row) for row in rows.values() if visible(row, hidden)]
+        extra = await charts_db.get_charts(
+            connection, [chart_id for chart_id in similar if chart_id not in shown]
+        )
+        for row in extra.values():
+            if visible(row, hidden):
+                shown[row.id] = row
+                scores[row.id] = constants.related_content_weight * similar[row.id]
+    scored = [(scores[row.id], row) for row in shown.values()]
     picked = diversify(scored, constants.related_shown, constants.max_per_charter)
     return await _finish(connection, picked, viewer_id)
 
@@ -219,36 +226,44 @@ async def for_you(
     """
     prefs = await preferences_of(connection, profile)
     pool = constants.for_you_candidates
+    days = constants.for_you_recent_days
     collaborative = _normalized(
         await recommendations_db.related_scores(connection, seed_chart_ids[:SEED_CHARTS])
     )
+    unknown = await recommendations_db.recommendable(
+        connection, list(collaborative), viewer_id, hidden_owners, seed_chart_ids
+    )
     fresh = await recommendations_db.fresh_charts(
-        connection, constants.for_you_recent_days, favourite_levels(prefs), pool // 3
+        connection,
+        days,
+        favourite_levels(prefs),
+        pool // 3,
+        viewer_id,
+        hidden_owners,
+        seed_chart_ids,
     )
-    followed = set(
-        await recommendations_db.followed_charts(
-            connection, followee_ids, constants.for_you_recent_days, pool // 4
-        )
+    followed = await recommendations_db.followed_charts(
+        connection, followee_ids, days, pool // 4, viewer_id, hidden_owners, seed_chart_ids
     )
-    popular = await recommendations_db.popular_charts(connection, pool // 3)
+    popular = await recommendations_db.popular_charts(
+        connection, pool // 3, viewer_id, hidden_owners, seed_chart_ids
+    )
     candidates = list(
         dict.fromkeys(
             [
-                *sorted(collaborative, key=lambda key: -collaborative[key])[: pool // 3],
+                *sorted(unknown, key=lambda key: (-collaborative[key], key))[: pool // 3],
                 *fresh,
                 *followed,
                 *popular,
             ]
         )
     )
-    excluded = set(seed_chart_ids)
-    if viewer_id is not None:
-        excluded |= await recommendations_db.engaged_or_member(connection, viewer_id, candidates)
-    rows = await charts_db.get_charts(
-        connection, [chart_id for chart_id in candidates if chart_id not in excluded]
-    )
+    rows = await charts_db.get_charts(connection, candidates)
     hidden = set(hidden_owners)
     shown = [row for row in rows.values() if visible(row, hidden)]
+    by_followees = await recommendations_db.by_accounts(
+        connection, followee_ids, [row.id for row in shown]
+    )
     top_like = max((row.log_like_score for row in shown), default=0.0)
     now = datetime.now(timezone.utc)
 
@@ -256,7 +271,7 @@ async def for_you(
         value = constants.for_you_collaborative_weight * collaborative.get(row.id, 0.0)
         if prefs is not None:
             value += constants.for_you_preference_weight * prefs.match(row)
-        if row.id in followed:
+        if row.id in by_followees:
             value += constants.for_you_followed_weight
         if top_like > 0:
             value += constants.for_you_popularity_weight * max(row.log_like_score, 0.0) / top_like
@@ -303,7 +318,7 @@ async def follow_suggestions(
     add(await recommendations_db.follow_candidates(connection, viewer_id, count * 5), 1.0)
     if profile is not None:
         add({key: score for (kind, key), score in profile.scores.items() if kind == "charter"}, 1.0)
-    add(await recommendations_db.popular_charters(connection, count * 3), 0.3)
+    add(await recommendations_db.popular_charters(connection, viewer_id, count * 3), 0.3)
     allowed = await recommendations_db.suggestable(connection, viewer_id, list(scores))
     ranked = sorted(allowed, key=lambda key: (-scores[key], key))[:count]
     accounts = await accounts_db.get_accounts(connection, ranked)
@@ -332,7 +347,7 @@ async def _run_job(
     context: AppContext,
     job: str,
     interval: timedelta,
-    work: Callable[[Connection, datetime | None], Awaitable[None]],
+    work: Callable[[Connection, datetime | None, datetime], Awaitable[None]],
 ) -> bool:
     """Run a periodic job in one transaction when it's due, recording the run.
 
@@ -340,7 +355,7 @@ async def _run_job(
         context: App context.
         job: Job name.
         interval: Time between runs.
-        work: Job body, given the connection and the previous run time.
+        work: Job body, given the connection, the previous run time and this run's start.
 
     Returns:
         bool: Whether it ran.
@@ -354,7 +369,7 @@ async def _run_job(
         due, last = await _due(connection, job, interval, now)
         if not due:
             return False
-        await work(connection, last)
+        await work(connection, last, now)
         await recommendations_db.mark_run(connection, job, now)
     return True
 
@@ -377,11 +392,11 @@ async def refresh_related(context: AppContext) -> None:
     shrinkage = constants.related_shrinkage
     started = time.monotonic()
 
-    async def full(connection: Connection, _: datetime | None) -> None:
+    async def full(connection: Connection, _: datetime | None, now: datetime) -> None:
         count = await recommendations_db.rebuild_related(
             connection, None, stored, min_shared, recent, weights, shrinkage
         )
-        await recommendations_db.mark_run(connection, RELATED_JOB, datetime.now(timezone.utc))
+        await recommendations_db.mark_run(connection, RELATED_JOB, now)
         logger.info(
             "rebuilt related charts of %d charts in %.1fs", count, time.monotonic() - started
         )
@@ -389,7 +404,7 @@ async def refresh_related(context: AppContext) -> None:
     if await _run_job(context, RELATED_FULL_JOB, timedelta(days=constants.related_full_days), full):
         return
 
-    async def incremental(connection: Connection, last: datetime | None) -> None:
+    async def incremental(connection: Connection, last: datetime | None, _: datetime) -> None:
         count = await recommendations_db.rebuild_related(
             connection, last, stored, min_shared, recent, weights, shrinkage
         )
@@ -409,7 +424,7 @@ async def refresh_site_shares(context: AppContext) -> None:
         context: App context.
     """
 
-    async def work(connection: Connection, _: datetime | None) -> None:
+    async def work(connection: Connection, _: datetime | None, __: datetime) -> None:
         await interests_db.refresh_site_shares(connection)
 
     await _run_job(

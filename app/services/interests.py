@@ -11,7 +11,7 @@ from app.database import interests as interests_db
 from app.database.charts import ChartRow
 from app.database.core import Connection
 from app.database.interests import InterestKind, InterestRow, InterestStateRow
-from app.settings import InterestConstants
+from app.settings import InterestConstants, RatingLimits
 from app.models.schemas import History
 from app.tag_query import AllOf, AnyOf, HasTag, NoneOf, TagExpression, tags_in
 from app.tag_query import parse as parse_tag_query
@@ -273,6 +273,7 @@ def split_tags(expression: TagExpression, negated: bool = False) -> tuple[set[st
 
 def search_activity(
     constants: InterestConstants,
+    rating: RatingLimits,
     tag_query: TagExpression | None,
     min_rating: int | None,
     max_rating: int | None,
@@ -281,11 +282,12 @@ def search_activity(
 ) -> Activity | None:
     """Work out what a structured search adds.
 
-    Asked-for tags gain weight and excluded ones lose it; a level range spreads its weight over its
-    width unless it is wider than the limit or open-ended.
+    Asked-for tags gain weight and excluded ones lose it; a level range, cut to the levels charts
+    can have, spreads its weight over its width unless it is wider than the limit or open-ended.
 
     Args:
         constants: Interest constants.
+        rating: Chart rating limits.
         tag_query: Tag filter.
         min_rating: Lowest level searched.
         max_rating: Highest level searched.
@@ -303,10 +305,11 @@ def search_activity(
             activity.add("tag", tag, weight)
         for tag in excluded - wanted:
             activity.add("tag", tag, -weight)
-    if min_rating is not None and max_rating is not None and min_rating <= max_rating:
-        width = max_rating - min_rating + 1
-        if width <= constants.max_level_span:
-            for level in range(min_rating, max_rating + 1):
+    if min_rating is not None and max_rating is not None:
+        low, high = max(min_rating, rating.min), min(max_rating, rating.max)
+        width = high - low + 1
+        if 0 < width <= constants.max_level_span:
+            for level in range(low, high + 1):
                 activity.add("level", str(level), weight / width)
     if difficulty is not None:
         activity.add("difficulty", difficulty, weight)
@@ -465,23 +468,26 @@ async def load_profile(
     """
     if not await interests_db.tracking_allowed(connection, sonolus_id, False):
         return None
-    state = await interests_db.get_state(connection, sonolus_id)
-    rows = await interests_db.get_interests(connection, sonolus_id)
+    state, rows = await interests_db.get_profile(connection, sonolus_id)
     return profile_from_rows(state, rows, constants.half_life_actions)
 
 
-def history_searches(constants: InterestConstants, history: History) -> list[Activity]:
+def history_searches(
+    constants: InterestConstants, rating: RatingLimits, history: History
+) -> list[Activity]:
     """Turn a logged-out browser's latest searches into activities, skipping invalid ones.
 
     Args:
         constants: Interest constants.
+        rating: Chart rating limits.
         history: The history.
 
     Returns:
         list[Activity]: The activities, oldest first.
     """
+    limit = constants.max_history_searches
     activities: list[Activity] = []
-    for search in history.searches[-constants.max_history_searches :]:
+    for search in history.searches[-limit:] if limit else []:
         expression: TagExpression | None = None
         if search.tag_query and search.tag_query.strip():
             try:
@@ -497,7 +503,13 @@ def history_searches(constants: InterestConstants, history: History) -> list[Act
                 continue
             tiers = frozenset(int(part) for part in parts)
         activity = search_activity(
-            constants, expression, search.min_rating, search.max_rating, search.difficulty, tiers
+            constants,
+            rating,
+            expression,
+            search.min_rating,
+            search.max_rating,
+            search.difficulty,
+            tiers,
         )
         if activity is not None:
             activities.append(activity)
@@ -505,13 +517,14 @@ def history_searches(constants: InterestConstants, history: History) -> list[Act
 
 
 async def history_activities(
-    connection: Connection, constants: InterestConstants, history: History
+    connection: Connection, constants: InterestConstants, rating: RatingLimits, history: History
 ) -> list[Activity]:
     """Turn a logged-out browser's history into activities, charts counting as looked at.
 
     Args:
         connection: Database connection.
         constants: Interest constants.
+        rating: Chart rating limits.
         history: The history; only the latest entries count.
 
     Returns:
@@ -520,7 +533,7 @@ async def history_activities(
     chart_ids = list(dict.fromkeys(history.chart_ids[-constants.max_history_charts :]))
     charts = await charts_db.get_charts(connection, chart_ids)
     reviewed = await interests_db.reviewed_charts(connection, list(charts))
-    activities = history_searches(constants, history)
+    activities = history_searches(constants, rating, history)
     for chart_id in chart_ids:
         chart = charts.get(chart_id)
         if chart is None or chart.status != "PUBLIC" or chart.hidden:
@@ -532,20 +545,21 @@ async def history_activities(
 
 
 async def history_profile(
-    connection: Connection, constants: InterestConstants, history: History
+    connection: Connection, constants: InterestConstants, rating: RatingLimits, history: History
 ) -> Profile:
     """Build a throwaway profile from a logged-out browser's history.
 
     Args:
         connection: Database connection.
         constants: Interest constants.
+        rating: Chart rating limits.
         history: The history.
 
     Returns:
         Profile: The profile.
     """
     profile = Profile()
-    for activity in await history_activities(connection, constants, history):
+    for activity in await history_activities(connection, constants, rating, history):
         apply(profile, activity, constants.half_life_actions)
     return profile
 
@@ -609,6 +623,7 @@ async def record_search(
     connection: Connection,
     sonolus_id: str,
     constants: InterestConstants,
+    rating: RatingLimits,
     tag_query: TagExpression | None,
     min_rating: int | None,
     max_rating: int | None,
@@ -621,6 +636,7 @@ async def record_search(
         connection: Database connection.
         sonolus_id: Searching account id.
         constants: Interest constants.
+        rating: Chart rating limits.
         tag_query: Tag filter.
         min_rating: Lowest level searched.
         max_rating: Highest level searched.
@@ -628,7 +644,7 @@ async def record_search(
         chart_tiers: Staff tiers searched.
     """
     activity = search_activity(
-        constants, tag_query, min_rating, max_rating, difficulty, chart_tiers
+        constants, rating, tag_query, min_rating, max_rating, difficulty, chart_tiers
     )
     if activity is None:
         return

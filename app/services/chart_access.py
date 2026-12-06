@@ -131,6 +131,29 @@ async def load_chart(
     return access
 
 
+async def account_can_read(connection: Connection, chart: ChartRow, sonolus_id: str) -> bool:
+    """Check whether an account may read a chart, following load_chart outside a request.
+
+    Args:
+        connection: Database connection.
+        chart: The chart.
+        sonolus_id: Account id.
+
+    Returns:
+        bool: Whether it may.
+    """
+    if chart.status != "PRIVATE" and not chart.hidden:
+        return True
+    if "chart.view_hidden" in await permissions_db.get_permissions(connection, sonolus_id):
+        return True
+    if chart.hidden:
+        return False
+    if sonolus_id == chart.author:
+        return True
+    collaborator = await collaborators_db.get_collaborator(connection, chart.id, sonolus_id)
+    return collaborator is not None and "read" in collaborator.permissions
+
+
 def listable(principal: Principal, chart: charts_db.ChartRow) -> bool:
     """Check whether a chart found through a list, not loaded by id, may be shown to the caller.
 

@@ -89,7 +89,7 @@ class SendNotification(schemas.Schema):
 
 
 async def _target_account(connection: Connection, sonolus_id: str) -> AccountRow:
-    """Load an account acted on by staff, or fail.
+    """Load an account, or fail.
 
     Args:
         connection: Database connection.
@@ -239,6 +239,7 @@ async def follow_account(
     if account_id == account.sonolus_id:
         raise bad_request("error.follow.self")
     async with context.database.transaction() as connection:
+        await social_db.lock_pair(connection, account.sonolus_id, account_id)
         await _social_target(connection, account_id)
         if await social_db.blocked_either_way(connection, account.sonolus_id, account_id):
             raise forbidden("error.follow.blocked")
@@ -341,6 +342,7 @@ async def list_followers(
     """
     page_size = context.constants.social.page_size
     async with context.database.connection() as connection:
+        await _target_account(connection, account_id)
         rows, total = await social_db.list_followers(connection, account_id, page, page_size)
         return await _follow_page(context, connection, rows, total, page, "follower_id", False)
 
@@ -366,6 +368,7 @@ async def list_following(
     page_size = context.constants.social.page_size
     own = principal.sonolus_id == account_id and not principal.is_oauth
     async with context.database.connection() as connection:
+        await _target_account(connection, account_id)
         rows, total = await social_db.list_following(connection, account_id, page, page_size)
         return await _follow_page(context, connection, rows, total, page, "followee_id", own)
 
@@ -390,6 +393,7 @@ async def block_account(
     if account_id == account.sonolus_id:
         raise bad_request("error.block.self")
     async with context.database.transaction() as connection:
+        await social_db.lock_pair(connection, account.sonolus_id, account_id)
         await _social_target(connection, account_id)
         if not await social_db.is_blocked(connection, account.sonolus_id, account_id) and (
             await social_db.block_count(connection, account.sonolus_id)

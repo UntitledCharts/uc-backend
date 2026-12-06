@@ -83,8 +83,8 @@ class DatabaseConfig(_Section):
         password: Database password.
         database: Database name.
         pool_min_size: Minimum connections kept per worker, at most pool_max_size.
-        pool_max_size: Maximum connections per worker, at least 2 since the background worker
-            holds one for its lock while each step takes another.
+        pool_max_size: Maximum connections per worker, at least 3 since the background worker's
+            two cycles each hold one for their lock while a step takes another.
         ssl: asyncpg ssl mode.
     """
 
@@ -94,7 +94,7 @@ class DatabaseConfig(_Section):
     password: str
     database: str
     pool_min_size: int = Field(ge=0)
-    pool_max_size: int = Field(ge=2)
+    pool_max_size: int = Field(ge=3)
     ssl: str
 
     @model_validator(mode="after")
@@ -631,7 +631,7 @@ class RecommendationConstants(_Section):
     related_content_weight: float = Field(ge=0)
     max_per_charter: int = Field(ge=1)
     for_you_count: int = Field(ge=1)
-    for_you_candidates: int = Field(ge=1)
+    for_you_candidates: int = Field(ge=4)
     for_you_recent_days: int = Field(ge=1)
     for_you_collaborative_weight: float = Field(ge=0)
     for_you_preference_weight: float = Field(ge=0)

@@ -246,6 +246,18 @@ async def create_invite(
     return record["id"], bool(record["created"]), record["expires_at"]
 
 
+async def lock_chart_members(connection: Connection, chart_id: str) -> None:
+    """Lock a chart's row against other member changes until the transaction ends.
+
+    Rows that reference the chart can still be inserted meanwhile.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+    """
+    await connection.execute("SELECT 1 FROM charts WHERE id = $1 FOR NO KEY UPDATE", chart_id)
+
+
 async def count_members(
     connection: Connection, chart_id: str, expiry_days: int, excluding: str
 ) -> int:
