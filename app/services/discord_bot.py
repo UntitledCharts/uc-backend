@@ -3,7 +3,6 @@ import datetime
 import logging
 import re
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import aiohttp
 
@@ -132,33 +131,33 @@ class DiscordBot:
     Attributes:
         config: Discord settings.
         http: Shared HTTP session.
-        sonolus_server_url: Public URL of the Sonolus server.
         chart_prefix: Chart item name prefix on the Sonolus server.
+        website_url: Base URL of the website.
     """
 
     def __init__(
         self,
         config: DiscordConfig,
         http: aiohttp.ClientSession,
-        sonolus_server_url: str,
         chart_prefix: str,
+        website_url: str,
     ) -> None:
         """Create the bot client.
 
         Args:
             config: Discord settings.
             http: Shared HTTP session.
-            sonolus_server_url: Public URL of the Sonolus server.
             chart_prefix: Chart item name prefix on the Sonolus server.
+            website_url: Base URL of the website.
         """
         self.config = config
         self.http = http
-        self.sonolus_server_url = sonolus_server_url
         self.chart_prefix = chart_prefix
+        self.website_url = website_url
         self._tasks: set[asyncio.Task] = set()
 
-    def level_link(self, chart_id: str) -> str:
-        """Build the open.sonolus.com link of a chart.
+    def chart_page(self, chart_id: str) -> str:
+        """Build the website link of a chart.
 
         Args:
             chart_id: Chart id.
@@ -166,8 +165,7 @@ class DiscordBot:
         Returns:
             str: The link.
         """
-        parsed = urlparse(self.sonolus_server_url)
-        return f"https://open.sonolus.com/{parsed.netloc}{parsed.path.rstrip('/')}/levels/{self.chart_prefix}{chart_id}"
+        return f"{self.website_url.rstrip('/')}/levels/{self.chart_prefix}{chart_id}"
 
     def _channel_id(self, channel: Channel) -> str:
         """Look up the configured channel id of an event.
@@ -250,7 +248,7 @@ class DiscordBot:
                     description=(
                         f"- *{escape_markdown(chart.artists)}*\n"
                         f"譜面作者 / Charted by: `{chart.charter}`\n\n"
-                        f"今すぐプレイ！ / Play it now!\n{self.level_link(chart.chart_id)}"
+                        f"今すぐプレイ！ / Play it now!\n{self.chart_page(chart.chart_id)}"
                     ),
                     color="YELLOW",
                     thumbnail=chart.jacket_url,
@@ -277,7 +275,7 @@ class DiscordBot:
                     description=(
                         f"The chart `{chart.title}` (`{chart.charter}`) "
                         f"was changed to `{new}` from `{previous}`.\n\n"
-                        f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
+                        f"{self.chart_page(chart.chart_id)}\n\nAction by `{actor}`"
                     ),
                     color=color,
                     thumbnail=chart.jacket_url,
@@ -300,7 +298,7 @@ class DiscordBot:
             description = (
                 f"Scheduled publish was **removed** for chart `{chart.title}` "
                 f"(`{chart.charter}`).\n\n"
-                f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
+                f"{self.chart_page(chart.chart_id)}\n\nAction by `{actor}`"
             )
             color = "ORANGE"
         else:
@@ -308,7 +306,7 @@ class DiscordBot:
                 f"New **scheduled publish** set for chart `{chart.title}` "
                 f"(`{chart.charter}`).\n\n"
                 f"Publish time: <t:{publish_seconds}:F>  (<t:{publish_seconds}:R>)\n\n"
-                f"{self.level_link(chart.chart_id)}\n\nAction by `{actor}`"
+                f"{self.chart_page(chart.chart_id)}\n\nAction by `{actor}`"
             )
             color = "GREEN"
         self.post(
@@ -338,7 +336,7 @@ class DiscordBot:
                     description=(
                         f"- *{escape_markdown(chart.artists)}*\n"
                         f"譜面作者 / Charted by: `{chart.charter}`\n\n"
-                        f"新着譜面 / New chart!\n{self.level_link(chart.chart_id)}"
+                        f"新着譜面 / New chart!\n{self.chart_page(chart.chart_id)}"
                     ),
                     color="GREEN",
                     thumbnail=chart.jacket_url,
@@ -361,7 +359,7 @@ class DiscordBot:
                     title="New upload",
                     description=(
                         f"`{chart.title}` (`{chart.charter}`) "
-                        f"was uploaded by `{uploader}`.\n\n{self.level_link(chart.chart_id)}"
+                        f"was uploaded by `{uploader}`.\n\n{self.chart_page(chart.chart_id)}"
                     ),
                     color="BLUE",
                     thumbnail=chart.jacket_url,
@@ -386,7 +384,7 @@ class DiscordBot:
                     description=(
                         f"`{commenter}` on `{chart.title}` "
                         f"(`{chart.charter}`):\n\n>>> {escape_markdown(content[:3500])}\n\n"
-                        f"{self.level_link(chart.chart_id)}"
+                        f"{self.chart_page(chart.chart_id)}"
                     ),
                     color="BLUE",
                     thumbnail=chart.jacket_url,
@@ -416,7 +414,7 @@ class DiscordBot:
         """
         lines = [
             f"`{chart.title}` (`{chart.charter}`)",
-            self.level_link(chart.chart_id),
+            self.chart_page(chart.chart_id),
         ]
         if note:
             lines.append(f"Note: {escape_markdown(note[:1000])}")
@@ -498,7 +496,7 @@ class DiscordBot:
         """
         lines = [
             f"`{chart.title}` (`{chart.charter}`)",
-            self.level_link(chart.chart_id),
+            self.chart_page(chart.chart_id),
             f"Reported: `{target}`",
         ]
         if reason:
@@ -537,7 +535,7 @@ class DiscordBot:
                     description=(
                         f"- *{escape_markdown(chart.artists)}*\n"
                         f"譜面作者 / Charted by: `{chart.charter}`\n\n"
-                        f"今すぐプレイ！ / Play it now!\n{self.level_link(chart.chart_id)}"
+                        f"今すぐプレイ！ / Play it now!\n{self.chart_page(chart.chart_id)}"
                     ),
                     color="YELLOW",
                     thumbnail=chart.jacket_url,
@@ -562,7 +560,7 @@ class DiscordBot:
             {
                 "name": name,
                 "message": {
-                    "content": self.level_link(chart.chart_id),
+                    "content": self.chart_page(chart.chart_id),
                     "allowed_mentions": {"parse": []},
                 },
             },

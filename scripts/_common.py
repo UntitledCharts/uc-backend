@@ -168,7 +168,10 @@ async def open_context(config: Config, constants: Constants) -> AsyncGenerator[A
     await storage.open()
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
     discord = DiscordBot(
-        config.discord, http, config.sonolus.server_url, config.sonolus.chart_prefix
+        config.discord,
+        http,
+        config.sonolus.chart_prefix,
+        config.server.website_url,
     )
     context = AppContext(
         config=config,
