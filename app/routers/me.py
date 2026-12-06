@@ -496,7 +496,7 @@ async def set_notification_read(
     context: Annotated[AppContext, Depends(get_context)],
     principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
 ) -> schemas.Notification:
-    """Mark a notification read or unread.
+    """Mark a notification read or unread and return it, so OAuth apps also need notifications:read.
 
     Args:
         notification_id: Notification id.
@@ -508,6 +508,7 @@ async def set_notification_read(
         schemas.Notification: The notification.
     """
     account = principal.require_account()
+    principal.require_scope("notifications:read")
     async with context.database.connection() as connection:
         row = await notifications_db.set_read(
             connection, notification_id, account.sonolus_id, body.is_read
