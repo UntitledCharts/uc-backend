@@ -343,6 +343,21 @@ async def list_invites_for_chart(
     )
 
 
+async def invite_chart(connection: Connection, invite_id: UUID) -> str | None:
+    """Find which chart an invite is for, without locking it.
+
+    Args:
+        connection: Database connection.
+        invite_id: Invite id.
+
+    Returns:
+        str | None: The chart id, or None when there is no such invite.
+    """
+    return await fetch_value(
+        connection, "SELECT chart_id FROM chart_collaborator_invites WHERE id = $1", invite_id
+    )
+
+
 async def take_invite(
     connection: Connection, invite_id: UUID, sonolus_id: str, expiry_days: int
 ) -> InviteRow | None:

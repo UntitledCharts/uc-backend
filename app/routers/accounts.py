@@ -274,7 +274,8 @@ async def unfollow_account(
         Response: Empty response.
     """
     account = principal.require_account()
-    async with context.database.connection() as connection:
+    async with context.database.transaction() as connection:
+        await social_db.lock_pair(connection, account.sonolus_id, account_id)
         await social_db.unfollow(connection, account.sonolus_id, account_id)
     return Response(status_code=204)
 

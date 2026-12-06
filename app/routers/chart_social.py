@@ -695,6 +695,7 @@ async def remove_collaborator(
             target = await collaborators_db.get_collaborator(connection, chart_id, account_id)
             if target is not None and "manage" in target.permissions:
                 raise forbidden("error.collaboration.cannot_manage_manager")
+        await collaborators_db.lock_chart_members(connection, chart_id)
         removed = await collaborators_db.remove_collaborator(connection, chart_id, account_id)
         cancelled = await collaborators_db.cancel_invite(connection, chart_id, account_id)
         if not removed and not cancelled:

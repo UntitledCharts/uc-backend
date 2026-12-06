@@ -798,6 +798,10 @@ async def accept_invite(
     """
     account = principal.require_account()
     async with context.database.transaction() as connection:
+        chart_id = await collaborators_db.invite_chart(connection, invite_id)
+        if chart_id is None:
+            raise not_found("error.collaboration.invite_not_found")
+        await collaborators_db.lock_chart_members(connection, chart_id)
         invite = await collaborators_db.take_invite(
             connection, invite_id, account.sonolus_id, context.constants.charts.invite_expiry_days
         )
@@ -897,6 +901,7 @@ async def accept_ownership_offer(
     """
     account = principal.require_account()
     async with context.database.transaction() as connection:
+        await collaborators_db.lock_chart_members(connection, chart_id)
         offer = await ownership_db.take_offer(
             connection, chart_id, account.sonolus_id, context.constants.charts.invite_expiry_days
         )
