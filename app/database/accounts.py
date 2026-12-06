@@ -539,8 +539,8 @@ async def tombstone_account(connection: Connection, sonolus_id: str) -> None:
         "DELETE FROM account_blocks WHERE blocker_id = $1",
         "DELETE FROM chart_notification_mutes WHERE sonolus_id = $1",
         "DELETE FROM chart_ownership_offers WHERE from_id = $1 OR to_id = $1",
-        "DELETE FROM account_interests WHERE sonolus_id = $1",
         "DELETE FROM account_interest_state WHERE sonolus_id = $1",
+        "DELETE FROM account_interests WHERE sonolus_id = $1",
         """
         UPDATE accounts
         SET banned = true, profile_hash = NULL, banner_hash = NULL, description = NULL,

@@ -206,13 +206,18 @@ async def store(
     """Merge the historic profiles under what's already stored.
 
     Stored interests, like the opens the migration converted, count as newer than every historic
-    event.
+    event. Interest writes wait until it commits, and accounts that opted out or were deleted since
+    the profiles were built are left out.
 
     Args:
         connection: Database connection inside a transaction.
         constants: Interest constants.
         profiles: Historic profiles by account.
     """
+    await connection.execute(
+        "LOCK TABLE account_interest_state, account_interests IN SHARE ROW EXCLUSIVE MODE"
+    )
+    skipped_accounts = {record[0] for record in await connection.fetch(SKIPPED_ACCOUNTS_QUERY)}
     half_life = constants.half_life_actions
     existing_state = {
         record["sonolus_id"]: record
@@ -231,6 +236,8 @@ async def store(
     state_rows: list[tuple[str, float, float, float]] = []
     interest_rows: list[tuple[str, str, str, float, float]] = []
     for account, profile in profiles.items():
+        if account in skipped_accounts:
+            continue
         stored = existing_state.get(account)
         later = float(stored["clock"]) if stored else 0.0
         decay = 0.5 ** (later / half_life)
