@@ -2301,6 +2301,7 @@ async def offer_chart(
             raise forbidden("error.ownership.not_owner")
         if access.chart.deleted_at is not None:
             raise not_found("error.chart.not_found")
+        await social_db.lock_accounts(connection, [account.sonolus_id, body.account_id])
         if await collaborators_db.get_collaborator(connection, chart_id, body.account_id) is None:
             raise bad_request("error.ownership.not_collaborator")
         target = await accounts_db.get_account(connection, body.account_id)

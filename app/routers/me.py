@@ -905,24 +905,22 @@ async def accept_ownership_offer(
         offer = await ownership_db.take_offer(
             connection, chart_id, account.sonolus_id, context.constants.charts.invite_expiry_days
         )
-        transferred = offer is not None and await ownership_db.transfer(
+        if offer is None or not await ownership_db.transfer(
             connection, chart_id, offer.from_id, account.sonolus_id
+        ):
+            raise not_found("error.ownership.offer_not_found")
+        await notify.send(
+            connection,
+            account.sonolus_id,
+            offer.from_id,
+            "ownership_accepted",
+            {
+                "chart": offer.chart_title,
+                "chart_id": chart_id,
+                "owner": notify.account_label(account),
+                "owner_id": account.sonolus_id,
+            },
         )
-        if offer is not None and transferred:
-            await notify.send(
-                connection,
-                account.sonolus_id,
-                offer.from_id,
-                "ownership_accepted",
-                {
-                    "chart": offer.chart_title,
-                    "chart_id": chart_id,
-                    "owner": notify.account_label(account),
-                    "owner_id": account.sonolus_id,
-                },
-            )
-    if not transferred:
-        raise not_found("error.ownership.offer_not_found")
     return Response(status_code=204)
 
 

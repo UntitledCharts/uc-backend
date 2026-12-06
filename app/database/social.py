@@ -35,22 +35,22 @@ class BlockRow(BaseModel):
     created_at: datetime
 
 
-async def lock_pair(connection: Connection, first_id: str, second_id: str) -> None:
-    """Lock two accounts' rows in a fixed order until the transaction ends.
+async def lock_accounts(connection: Connection, account_ids: list[str]) -> None:
+    """Lock accounts' rows in id order until the transaction ends.
 
-    Follows and blocks between the two, and each account's limit checks, then run one at a time.
+    Follows, blocks, invites and ownership offers between them, and each account's limit checks,
+    then run one at a time. Take it before locking any chart.
 
     Args:
         connection: Database connection inside a transaction.
-        first_id: One account id.
-        second_id: The other account id.
+        account_ids: Account ids.
     """
     await connection.execute(
         """
         SELECT 1 FROM accounts WHERE sonolus_id = ANY($1::text[])
         ORDER BY sonolus_id FOR NO KEY UPDATE
         """,
-        [first_id, second_id],
+        account_ids,
     )
 
 

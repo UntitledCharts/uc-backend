@@ -5,7 +5,7 @@ from typing import Any
 from app.database.core import Connection, fetch_value
 
 PUBLIC_CHART = """
-    c.status = 'PUBLIC' AND c.deleted_at IS NULL
+    c.status = 'PUBLIC' AND c.deleted_at IS NULL AND c.author IS NOT NULL
     AND c.author NOT IN (SELECT sonolus_id FROM accounts WHERE deleted_at IS NOT NULL)
 """
 
