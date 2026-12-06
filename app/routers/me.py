@@ -885,9 +885,7 @@ async def list_ownership_offers(
 async def accept_ownership_offer(
     chart_id: Annotated[str, Path(max_length=64)],
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[
-        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
-    ],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> Response:
     """Take over a chart offered to the caller; its old owner stays on as a full collaborator.
 
@@ -900,13 +898,20 @@ async def accept_ownership_offer(
         Response: Empty response.
     """
     account = principal.require_account()
+    expiry = context.constants.charts.invite_expiry_days
     async with context.database.transaction() as connection:
+        pending = await ownership_db.get_offer(connection, chart_id, expiry)
+        if pending is None or pending.to_id != account.sonolus_id:
+            raise not_found("error.ownership.offer_not_found")
+        await social_db.lock_accounts(connection, [pending.from_id, account.sonolus_id])
         await collaborators_db.lock_chart_members(connection, chart_id)
-        offer = await ownership_db.take_offer(
-            connection, chart_id, account.sonolus_id, context.constants.charts.invite_expiry_days
-        )
-        if offer is None or not await ownership_db.transfer(
-            connection, chart_id, offer.from_id, account.sonolus_id
+        offer = await ownership_db.take_offer(connection, chart_id, account.sonolus_id, expiry)
+        if (
+            offer is None
+            or offer.from_id != pending.from_id
+            or not await ownership_db.transfer(
+                connection, chart_id, offer.from_id, account.sonolus_id
+            )
         ):
             raise not_found("error.ownership.offer_not_found")
         await notify.send(

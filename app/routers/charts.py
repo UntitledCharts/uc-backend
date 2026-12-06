@@ -2276,9 +2276,7 @@ async def offer_chart(
     chart_id: str,
     body: TransferBody,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[
-        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
-    ],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> schemas.OwnershipOffer:
     """Offer a chart to one of its collaborators, replacing the chart's earlier offer.
 
