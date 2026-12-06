@@ -2,6 +2,7 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from app.database.collaborators import lock_account_charts
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
 
 ACCOUNT_COLUMNS = """
@@ -515,6 +516,7 @@ async def tombstone_account(connection: Connection, sonolus_id: str) -> None:
         connection: Database connection inside a transaction.
         sonolus_id: Sonolus account id.
     """
+    await lock_account_charts(connection, sonolus_id)
     for statement in (
         "DELETE FROM charts WHERE author = $1",
         "DELETE FROM comments WHERE commenter = $1",

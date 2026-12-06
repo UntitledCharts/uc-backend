@@ -470,6 +470,23 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
     return set(invite.permissions) <= set(granted)
 
 
+async def lock_account_charts(connection: Connection, sonolus_id: str) -> None:
+    """Lock every chart an account collaborates on, in id order, before removing it from them.
+
+    Args:
+        connection: Database connection inside a transaction.
+        sonolus_id: Account id.
+    """
+    await connection.execute(
+        """
+        SELECT 1 FROM charts
+        WHERE id IN (SELECT chart_id FROM chart_collaborators WHERE sonolus_id = $1)
+        ORDER BY id FOR NO KEY UPDATE
+        """,
+        sonolus_id,
+    )
+
+
 async def take_all_for_account(connection: Connection, sonolus_id: str) -> str | None:
     """Remove every collaboration and pending invite of an account.
 
@@ -481,6 +498,7 @@ async def take_all_for_account(connection: Connection, sonolus_id: str) -> str |
         str | None: JSON snapshot of what was removed, for restoring it later, or None when the
             account had nothing.
     """
+    await lock_account_charts(connection, sonolus_id)
     collaborations = await connection.fetch(
         """
         DELETE FROM chart_collaborators WHERE sonolus_id = $1
@@ -535,6 +553,10 @@ async def restore_for_account(connection: Connection, sonolus_id: str, snapshot:
         int: Collaborations and invites restored.
     """
     data = json.loads(snapshot)
+    await connection.execute(
+        "SELECT 1 FROM charts WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
+        [item["chart_id"] for item in data.get("collaborations", [])],
+    )
     restored = await connection.fetchval(
         """
         WITH added AS (
