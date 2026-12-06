@@ -175,9 +175,13 @@ OAuthScope = Literal[
     "comment:write",
     "leaderboard:delete",
     "notifications:read",
-    "notifications:write",
+    "notifications:mark",
+    "notifications:delete",
+    "notifications:chart",
     "user:read",
-    "user:edit",
+    "user:description",
+    "user:avatar",
+    "user:banner",
 ]
 
 SCOPE_DESCRIPTIONS: dict[str, str] = {
@@ -190,24 +194,59 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
     "chart:like": "Like and unlike charts as you.",
     "comment:write": "Post and delete your comments.",
     "leaderboard:delete": "Delete your leaderboard records.",
-    "notifications:read": "Read your notifications.",
-    "notifications:write": "Mark your notifications read or unread and delete them.",
+    "notifications:read": "Read your notifications, collaboration invites and ownership offers.",
+    "notifications:mark": "Mark your notifications read or unread.",
+    "notifications:delete": "Delete your notifications.",
+    "notifications:chart": "Mute or unmute notifications about a chart.",
     "user:read": "Read your account information.",
-    "user:edit": "Change your avatar, banner and profile description.",
+    "user:description": "Change your profile description.",
+    "user:avatar": "Change or remove your profile picture.",
+    "user:banner": "Change or remove your profile background.",
+}
+
+SCOPE_PARENTS: dict[str, str] = {
+    "chart:upload": "chart:read",
+    "chart:edit": "chart:read",
+    "chart:metadata": "chart:read",
+    "chart:visibility": "chart:read",
+    "chart:delete": "chart:read",
+    "notifications:mark": "notifications:read",
+    "notifications:delete": "notifications:read",
+    "notifications:chart": "notifications:read",
+    "user:description": "user:read",
+    "user:avatar": "user:read",
+    "user:banner": "user:read",
 }
 
 ALL_SCOPES: tuple[str, ...] = tuple(SCOPE_DESCRIPTIONS)
 
 
+def with_parents(scopes: Iterable[str]) -> list[str]:
+    """Add every known scope's parents, since a scope only works alongside its parent.
+
+    Args:
+        scopes: Scopes; unknown ones are dropped.
+
+    Returns:
+        list[str]: The scopes and their parents, parents before their children.
+    """
+    granted: set[str] = set()
+    for scope in scopes:
+        while scope in SCOPE_DESCRIPTIONS and scope not in granted:
+            granted.add(scope)
+            scope = SCOPE_PARENTS.get(scope, "")
+    return [scope for scope in ALL_SCOPES if scope in granted]
+
+
 def parse_scopes(scope: str | None) -> list[str]:
-    """Split a space-separated scope string, keeping known scopes only.
+    """Split a space-separated scope string into known scopes and their parents.
 
     Args:
         scope: Scope string from an OAuth request.
 
     Returns:
-        list[str]: Known scopes in request order without duplicates.
+        list[str]: Known scopes and their parents, parents before their children.
     """
     if not scope:
         return []
-    return list(dict.fromkeys(item for item in scope.split(" ") if item in SCOPE_DESCRIPTIONS))
+    return with_parents(scope.split(" "))

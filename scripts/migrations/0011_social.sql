@@ -1,10 +1,41 @@
 SET LOCAL lock_timeout = '10s';
 
-UPDATE oauth_tokens SET scopes = array_remove(scopes, 'chart:collaborate')
-WHERE 'chart:collaborate' = ANY (scopes);
+CREATE FUNCTION pg_temp.migrate_oauth_scopes(scopes text[]) RETURNS text[]
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT ARRAY(
+        SELECT DISTINCT COALESCE(expansion.granted, stored.scope)
+        FROM unnest(scopes) AS stored(scope)
+        LEFT JOIN (VALUES
+            ('user:edit', 'user:read'),
+            ('user:edit', 'user:description'),
+            ('user:edit', 'user:avatar'),
+            ('user:edit', 'user:banner'),
+            ('notifications:write', 'notifications:read'),
+            ('notifications:write', 'notifications:mark'),
+            ('notifications:write', 'notifications:delete'),
+            ('notifications:write', 'notifications:chart'),
+            ('chart:upload', 'chart:read'),
+            ('chart:upload', 'chart:upload'),
+            ('chart:edit', 'chart:read'),
+            ('chart:edit', 'chart:edit'),
+            ('chart:metadata', 'chart:read'),
+            ('chart:metadata', 'chart:metadata'),
+            ('chart:visibility', 'chart:read'),
+            ('chart:visibility', 'chart:visibility'),
+            ('chart:delete', 'chart:read'),
+            ('chart:delete', 'chart:delete')
+        ) AS expansion(scope, granted) ON expansion.scope = stored.scope
+        WHERE stored.scope <> 'chart:collaborate'
+        ORDER BY 1
+    )
+$$;
 
-UPDATE oauth_authorization_codes SET scopes = array_remove(scopes, 'chart:collaborate')
-WHERE 'chart:collaborate' = ANY (scopes);
+UPDATE oauth_tokens SET scopes = pg_temp.migrate_oauth_scopes(scopes)
+WHERE scopes <> pg_temp.migrate_oauth_scopes(scopes);
+
+UPDATE oauth_authorization_codes SET scopes = pg_temp.migrate_oauth_scopes(scopes)
+WHERE scopes <> pg_temp.migrate_oauth_scopes(scopes);
 
 ALTER TABLE charts ADD COLUMN storage_owner text;
 

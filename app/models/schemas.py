@@ -970,10 +970,12 @@ class ScopeInfo(Schema):
     Attributes:
         scope: Scope name.
         description: What the scope allows.
+        parent: Scope this one only works alongside, None for a top-level scope.
     """
 
     scope: str
     description: str
+    parent: str | None = None
 
 
 class OAuthAuthorization(Schema):

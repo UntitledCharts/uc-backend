@@ -9,6 +9,7 @@ from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
 from app.database import account_settings as settings_db
 from app.database import accounts as accounts_db
+from app.database import charts as charts_db
 from app.database import collaborators as collaborators_db
 from app.database import comments as comments_db
 from app.database import leaderboards as leaderboards_db
@@ -221,23 +222,24 @@ async def post_comment(
         row = await comments_db.create_comment(
             connection, chart_id, account.sonolus_id, body.content, body.reply_to
         )
-        if row is None:
+        chart = await charts_db.get_chart(connection, chart_id) if row is not None else None
+        if row is None or chart is None:
             raise not_found("error.chart.not_found")
-        await notify.new_comment(connection, access.chart, row, account, replied)
+        await notify.new_comment(connection, chart, row, account, replied)
         if (
             interests.tracked_account(principal) is not None
-            and not access.chart.hidden
+            and not chart.hidden
             and not await comments_db.commented_before(
                 connection, chart_id, account.sonolus_id, row.id
             )
         ):
             await interests.record_chart(
-                connection, account.sonolus_id, access.chart, "comment", context.constants.interests
+                connection, account.sonolus_id, chart, "comment", context.constants.interests
             )
         tags = await account_tags.load(connection, [account.sonolus_id], context.storage)
         extra = await comment_context(connection, [row], account.sonolus_id)
     context.discord.new_comment(
-        present.discord_chart(access.chart, context.storage),
+        present.discord_chart(chart, context.storage),
         f"{account.sonolus_username}#{account.sonolus_handle}",
         body.content,
     )
@@ -745,7 +747,7 @@ async def set_notification_settings(
     chart_id: str,
     body: ChartNotificationChange,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:chart"))],
 ) -> schemas.ChartNotificationSettings:
     """Mute or unmute notifications about a chart.
 

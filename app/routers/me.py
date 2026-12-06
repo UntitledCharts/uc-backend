@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, Path, Query, Response, UploadFile
 from pydantic import Field
 
-from app.auth.catalog import SCOPE_DESCRIPTIONS
+from app.auth.catalog import ALL_SCOPES
 from app.auth.principal import Principal, auth
 from app.context import AppContext, get_context
 from app.database import account_settings as settings_db
@@ -174,7 +174,9 @@ async def get_me(
 async def update_me(
     body: UpdateMe,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[
+        Principal, Depends(auth(account=True, scope="user:description", banned=False))
+    ],
 ) -> Response:
     """Change the caller's profile description.
 
@@ -220,7 +222,7 @@ async def get_settings(
 async def update_settings(
     body: SettingsChange,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> schemas.AccountSettings:
     """Change some of the caller's settings.
 
@@ -320,7 +322,7 @@ async def _remove_image(context: AppContext, principal: Principal, kind: str) ->
 @router.put("/avatar", response_model=schemas.ImageRef)
 async def put_avatar(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="user:avatar", banned=False))],
     file: Annotated[UploadFile, File()],
 ) -> schemas.ImageRef:
     """Replace the caller's avatar.
@@ -339,7 +341,7 @@ async def put_avatar(
 @router.delete("/avatar", status_code=204)
 async def delete_avatar(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="user:avatar", banned=False))],
 ) -> Response:
     """Remove the caller's avatar.
 
@@ -357,7 +359,7 @@ async def delete_avatar(
 @router.put("/banner", response_model=schemas.ImageRef)
 async def put_banner(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="user:banner", banned=False))],
     file: Annotated[UploadFile, File()],
 ) -> schemas.ImageRef:
     """Replace the caller's banner.
@@ -376,7 +378,7 @@ async def put_banner(
 @router.delete("/banner", status_code=204)
 async def delete_banner(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="user:edit", banned=False))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="user:banner", banned=False))],
 ) -> Response:
     """Remove the caller's banner.
 
@@ -442,7 +444,7 @@ async def list_notifications(
 async def mark_notifications_read(
     body: ShownNotifications,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:mark"))],
 ) -> Response:
     """Mark the notifications a list just showed read, and only those.
 
@@ -479,7 +481,7 @@ async def read_notification(
     account = principal.require_account()
     fetch = (
         notifications_db.read_notification
-        if principal.has_scope("notifications:write")
+        if principal.has_scope("notifications:mark")
         else notifications_db.get_notification
     )
     async with context.database.connection() as connection:
@@ -494,9 +496,9 @@ async def set_notification_read(
     notification_id: Annotated[int, Path(ge=1, le=2147483647)],
     body: ReadState,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:mark"))],
 ) -> schemas.Notification:
-    """Mark a notification read or unread and return it, so OAuth apps also need notifications:read.
+    """Mark a notification read or unread and return it.
 
     Args:
         notification_id: Notification id.
@@ -508,7 +510,6 @@ async def set_notification_read(
         schemas.Notification: The notification.
     """
     account = principal.require_account()
-    principal.require_scope("notifications:read")
     async with context.database.connection() as connection:
         row = await notifications_db.set_read(
             connection, notification_id, account.sonolus_id, body.is_read
@@ -522,7 +523,7 @@ async def set_notification_read(
 async def delete_notification(
     notification_id: Annotated[int, Path(ge=1, le=2147483647)],
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:write"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:delete"))],
 ) -> Response:
     """Delete one of the caller's notifications.
 
@@ -721,10 +722,7 @@ async def list_authorizations(
             client_id=row.client_id,
             name=row.name,
             description=row.description,
-            scopes=[
-                schemas.ScopeInfo(scope=scope, description=SCOPE_DESCRIPTIONS.get(scope, scope))
-                for scope in sorted(row.scopes)
-            ],
+            scopes=[present.scope_info(scope) for scope in ALL_SCOPES if scope in row.scopes],
             authorized_at=row.authorized_at,
             last_used_at=row.last_used_at,
         )

@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 
 from app import public_assets
+from app.auth.catalog import SCOPE_DESCRIPTIONS, SCOPE_PARENTS
 from app.badges import BADGES, automatic_badges, display_order, image_asset
 from app.database.accounts import AccountRow
 from app.database.badges import BadgeRow
@@ -662,4 +663,18 @@ def discord_chart(row: ChartRow, storage: Storage) -> ChartSummary:
         row.artists,
         row.charter_full,
         storage.public_url(chart_file_key(row, row.jacket_file_hash)),
+    )
+
+
+def scope_info(scope: str) -> schemas.ScopeInfo:
+    """Describe a known OAuth scope.
+
+    Args:
+        scope: Scope name.
+
+    Returns:
+        schemas.ScopeInfo: The scope, its description and its parent.
+    """
+    return schemas.ScopeInfo(
+        scope=scope, description=SCOPE_DESCRIPTIONS[scope], parent=SCOPE_PARENTS.get(scope)
     )
