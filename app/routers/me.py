@@ -759,7 +759,7 @@ async def revoke_authorization(
 @router.get("/collaboration-invites", response_model=list[schemas.CollaboratorInvite])
 async def list_invites(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:read"))],
 ) -> list[schemas.CollaboratorInvite]:
     """List collaboration invites the caller received.
 
@@ -782,9 +782,7 @@ async def list_invites(
 async def accept_invite(
     invite_id: UUID,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[
-        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
-    ],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> Response:
     """Accept a collaboration invite.
 
@@ -837,7 +835,7 @@ async def accept_invite(
 async def decline_invite(
     invite_id: UUID,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
 ) -> Response:
     """Decline a collaboration invite.
 
@@ -862,7 +860,7 @@ async def decline_invite(
 @router.get("/ownership-offers", response_model=list[schemas.OwnershipOffer])
 async def list_ownership_offers(
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="notifications:read"))],
 ) -> list[schemas.OwnershipOffer]:
     """List the charts offered to the caller.
 
@@ -933,7 +931,7 @@ async def accept_ownership_offer(
 async def decline_ownership_offer(
     chart_id: Annotated[str, Path(max_length=64)],
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
 ) -> Response:
     """Turn down a chart offered to the caller.
 

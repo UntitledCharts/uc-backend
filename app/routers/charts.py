@@ -2334,7 +2334,7 @@ async def offer_chart(
 async def get_chart_offer(
     chart_id: str,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:read"))],
 ) -> schemas.OwnershipOffer:
     """Return a chart's pending ownership offer, to its owner or the collaborator offered it.
 
@@ -2361,7 +2361,7 @@ async def get_chart_offer(
 async def cancel_chart_offer(
     chart_id: str,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
 ) -> Response:
     """Withdraw a chart's ownership offer.
 

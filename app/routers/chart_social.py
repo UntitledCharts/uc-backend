@@ -497,7 +497,7 @@ def _check_grantable(access: ChartAccess, permissions: list[str]) -> None:
 async def list_collaborators(
     chart_id: str,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:read"))],
 ) -> schemas.CollaboratorList:
     """List a chart's collaborators and, for managers, pending invites.
 
@@ -542,9 +542,7 @@ async def invite_collaborator(
     chart_id: str,
     body: InviteBody,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[
-        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
-    ],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> schemas.CollaboratorInvite:
     """Invite an account to collaborate on a chart.
 
@@ -631,9 +629,7 @@ async def update_collaborator(
     account_id: str,
     body: CollaboratorPermissions,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[
-        Principal, Depends(auth(account=True, scope="chart:collaborate", banned=False))
-    ],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
 ) -> Response:
     """Change a collaborator's permissions.
 
@@ -678,7 +674,7 @@ async def remove_collaborator(
     chart_id: str,
     account_id: str,
     context: Annotated[AppContext, Depends(get_context)],
-    principal: Annotated[Principal, Depends(auth(account=True, scope="chart:collaborate"))],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
 ) -> Response:
     """Remove a collaborator, cancel an invite, or leave a chart.
 

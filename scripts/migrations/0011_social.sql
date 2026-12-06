@@ -1,5 +1,11 @@
 SET LOCAL lock_timeout = '10s';
 
+UPDATE oauth_tokens SET scopes = array_remove(scopes, 'chart:collaborate')
+WHERE 'chart:collaborate' = ANY (scopes);
+
+UPDATE oauth_authorization_codes SET scopes = array_remove(scopes, 'chart:collaborate')
+WHERE 'chart:collaborate' = ANY (scopes);
+
 ALTER TABLE charts ADD COLUMN storage_owner text;
 
 ALTER TABLE charts ADD COLUMN release_announced boolean DEFAULT false NOT NULL;
