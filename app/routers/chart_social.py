@@ -595,7 +595,9 @@ async def invite_collaborator(
             )
             >= context.constants.charts.max_collaborators
         ):
-            raise conflict("error.collaboration.limit")
+            raise conflict(
+                "error.collaboration.limit", limit=context.constants.charts.max_collaborators
+            )
         invite_id, created, expires_at = await collaborators_db.create_invite(
             connection,
             chart_id,
