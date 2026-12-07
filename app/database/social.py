@@ -105,6 +105,34 @@ async def follow(connection: Connection, follower_id: str, followee_id: str, not
     return bool(created)
 
 
+async def set_follow_notify(
+    connection: Connection, follower_id: str, followee_id: str, notify: bool
+) -> bool:
+    """Turn an existing follow's bell on or off.
+
+    Args:
+        connection: Database connection.
+        follower_id: Following account id.
+        followee_id: Followed account id.
+        notify: Whether to be notified of the followee's new charts.
+
+    Returns:
+        bool: Whether the follow exists.
+    """
+    updated = await fetch_value(
+        connection,
+        """
+        UPDATE account_follows SET notify = $3
+        WHERE follower_id = $1 AND followee_id = $2
+        RETURNING true
+        """,
+        follower_id,
+        followee_id,
+        notify,
+    )
+    return bool(updated)
+
+
 async def unfollow(connection: Connection, follower_id: str, followee_id: str) -> bool:
     """Stop following an account.
 

@@ -139,20 +139,22 @@ async def list_offers_for_account(
     )
 
 
-async def cancel_offer(connection: Connection, chart_id: str) -> bool:
-    """Withdraw a chart's offer.
+async def cancel_offer(connection: Connection, chart_id: str, from_id: str) -> bool:
+    """Withdraw a chart's offer made by an account.
 
     Args:
         connection: Database connection.
         chart_id: Chart id.
+        from_id: Account that made the offer.
 
     Returns:
         bool: Whether an offer was withdrawn.
     """
     deleted = await fetch_value(
         connection,
-        "DELETE FROM chart_ownership_offers WHERE chart_id = $1 RETURNING true",
+        "DELETE FROM chart_ownership_offers WHERE chart_id = $1 AND from_id = $2 RETURNING true",
         chart_id,
+        from_id,
     )
     return bool(deleted)
 

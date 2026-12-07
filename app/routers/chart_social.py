@@ -648,6 +648,7 @@ async def update_collaborator(
         Response: Empty response.
     """
     async with context.database.transaction() as connection:
+        await collaborators_db.lock_chart_members(connection, chart_id)
         access = await load_chart(connection, principal, chart_id)
         permissions = with_read(body.permissions)
         _check_grantable(access, permissions)
@@ -656,7 +657,6 @@ async def update_collaborator(
             raise not_found("error.collaboration.not_member")
         if not access.is_owner and "manage" in target.permissions:
             raise forbidden("error.collaboration.cannot_manage_manager")
-        await collaborators_db.lock_chart_members(connection, chart_id)
         await collaborators_db.set_permissions(connection, chart_id, account_id, permissions)
         if sorted(set(permissions)) != sorted(target.permissions):
             await notify.send(
@@ -693,6 +693,7 @@ async def remove_collaborator(
     """
     account = principal.require_account()
     async with context.database.transaction() as connection:
+        await collaborators_db.lock_chart_members(connection, chart_id)
         access = await load_chart(connection, principal, chart_id)
         leaving = account.sonolus_id == account_id
         if not leaving and not access.is_owner:
@@ -701,7 +702,6 @@ async def remove_collaborator(
             target = await collaborators_db.get_collaborator(connection, chart_id, account_id)
             if target is not None and "manage" in target.permissions:
                 raise forbidden("error.collaboration.cannot_manage_manager")
-        await collaborators_db.lock_chart_members(connection, chart_id)
         removed = await collaborators_db.remove_collaborator(connection, chart_id, account_id)
         cancelled = await collaborators_db.cancel_invite(connection, chart_id, account_id)
         if not removed and not cancelled:

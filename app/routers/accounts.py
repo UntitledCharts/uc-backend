@@ -49,6 +49,16 @@ class FollowBody(schemas.Schema):
     notify: bool = True
 
 
+class FollowBell(schemas.Schema):
+    """A followed account's bell.
+
+    Attributes:
+        notify: Whether to hear about its new charts.
+    """
+
+    notify: bool
+
+
 class BanRequest(schemas.Schema):
     """Ban options.
 
@@ -254,6 +264,34 @@ async def follow_account(
             connection, account.sonolus_id, account_id
         ):
             await notify.new_follower(connection, account, account_id)
+    return schemas.FollowState(following=True, notify=body.notify)
+
+
+@router.patch("/accounts/{account_id}/follow", response_model=schemas.FollowState)
+async def set_follow_bell(
+    account_id: str,
+    body: FollowBell,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
+) -> schemas.FollowState:
+    """Turn new chart notifications of a followed account on or off, never following it.
+
+    Args:
+        account_id: Followed account.
+        body: The bell.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.FollowState: The follow.
+    """
+    account = principal.require_account()
+    async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, account_id])
+        if not await social_db.set_follow_notify(
+            connection, account.sonolus_id, account_id, body.notify
+        ):
+            raise not_found("error.follow.not_following")
     return schemas.FollowState(following=True, notify=body.notify)
 
 

@@ -2294,12 +2294,13 @@ async def offer_chart(
     account = principal.require_account()
     expiry = context.constants.charts.invite_expiry_days
     async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, body.account_id])
+        await collaborators_db.lock_chart_members(connection, chart_id)
         access = await load_chart(connection, principal, chart_id)
         if not access.is_owner:
             raise forbidden("error.ownership.not_owner")
         if access.chart.deleted_at is not None:
             raise not_found("error.chart.not_found")
-        await social_db.lock_accounts(connection, [account.sonolus_id, body.account_id])
         if await collaborators_db.get_collaborator(connection, chart_id, body.account_id) is None:
             raise bad_request("error.ownership.not_collaborator")
         target = await accounts_db.get_account(connection, body.account_id)
@@ -2377,6 +2378,6 @@ async def cancel_chart_offer(
         access = await load_chart(connection, principal, chart_id)
         if not access.is_owner:
             raise forbidden("error.ownership.not_owner")
-        if not await ownership_db.cancel_offer(connection, chart_id):
+        if not await ownership_db.cancel_offer(connection, chart_id, access.chart.author):
             raise not_found("error.ownership.offer_not_found")
     return Response(status_code=204)
