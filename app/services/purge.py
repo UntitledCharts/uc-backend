@@ -4,14 +4,13 @@ from app.database import charts as charts_db
 from app.services import resource_files
 
 
-async def purge_chart(context: AppContext, chart_id: str, grace_days: int | None = None) -> bool:
+async def purge_chart(context: AppContext, chart_id: str, grace_days: int) -> bool:
     """Delete a chart's row, then its files on a best-effort basis.
 
     Args:
         context: App context.
         chart_id: Chart id.
-        grace_days: Only purge a chart soft-deleted at least this many days ago, None to purge it
-            regardless.
+        grace_days: Only purge a chart soft-deleted at least this many days ago.
 
     Returns:
         bool: Whether the chart was purged.

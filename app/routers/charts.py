@@ -34,7 +34,6 @@ from app.services import (
     conversion_runner,
     interests,
     notify,
-    purge,
     recommendations,
     staff_log,
 )
@@ -1431,15 +1430,17 @@ async def delete_chart(
     """
     if instant:
         principal.require_permission("chart.hard_delete")
-    async with context.database.connection() as connection:
+    storage_owner: str | None = None
+    async with context.database.transaction() as connection:
+        await collaborators_db.lock_chart_members(connection, chart_id)
         access = await load_chart(connection, principal, chart_id)
         if not access.is_owner:
             principal.require_permission("chart.delete")
             await require_outranks_owner(connection, access)
-    if instant:
-        if not await purge.purge_chart(context, chart_id):
-            raise not_found("error.chart.not_found")
-        async with context.database.connection() as connection:
+        if instant:
+            deleted, storage_owner = await charts_db.hard_delete(connection, chart_id)
+            if not deleted:
+                raise not_found("error.chart.not_found")
             await staff_log.record(
                 context,
                 connection,
@@ -1458,10 +1459,7 @@ async def delete_chart(
                     "chart_deleted",
                     {"chart": access.chart.title},
                 )
-        return Response(status_code=204)
-    async with context.database.transaction() as connection:
-        deleted_at = await charts_db.soft_delete(connection, chart_id)
-        if deleted_at is not None and not access.is_owner:
+        elif await charts_db.soft_delete(connection, chart_id) is not None and not access.is_owner:
             await staff_log.record(
                 context,
                 connection,
@@ -1479,6 +1477,8 @@ async def delete_chart(
                 "chart_deleted",
                 {"chart": access.chart.title, "chart_id": chart_id},
             )
+    if storage_owner:
+        await context.storage.discard_prefix(f"{storage_owner}/{chart_id}/")
     return Response(status_code=204)
 
 
