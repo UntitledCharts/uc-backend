@@ -417,6 +417,16 @@ TOMBSTONED = """
     AND NOT EXISTS (SELECT 1 FROM chart_collaborator_invites ci WHERE ci.sonolus_id = a.sonolus_id)
     AND NOT EXISTS (SELECT 1 FROM account_settings ast WHERE ast.sonolus_id = a.sonolus_id)
     AND NOT EXISTS (SELECT 1 FROM account_badges ab WHERE ab.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follows f WHERE f.follower_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follows f WHERE f.followee_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follow_notices fn WHERE fn.follower_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follow_notices fn WHERE fn.followee_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_blocks b WHERE b.blocker_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_notification_mutes m WHERE m.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_ownership_offers o WHERE o.from_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_ownership_offers o WHERE o.to_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_interest_state s WHERE s.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_interests i WHERE i.sonolus_id = a.sonolus_id)
 """
 
 

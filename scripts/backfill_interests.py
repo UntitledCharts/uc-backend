@@ -206,8 +206,8 @@ async def store(
     """Merge the historic profiles under what's already stored.
 
     Stored interests, like the opens the migration converted, count as newer than every historic
-    event. Interest writes wait until it commits, and accounts that opted out or were deleted since
-    the profiles were built are left out.
+    event. Settings and interest writes wait until it commits, and accounts that opted out or were
+    deleted since the profiles were built are left out.
 
     Args:
         connection: Database connection inside a transaction.
@@ -215,7 +215,8 @@ async def store(
         profiles: Historic profiles by account.
     """
     await connection.execute(
-        "LOCK TABLE account_interest_state, account_interests IN SHARE ROW EXCLUSIVE MODE"
+        "LOCK TABLE account_settings, account_interest_state, account_interests"
+        " IN SHARE ROW EXCLUSIVE MODE"
     )
     skipped_accounts = {record[0] for record in await connection.fetch(SKIPPED_ACCOUNTS_QUERY)}
     half_life = constants.half_life_actions
