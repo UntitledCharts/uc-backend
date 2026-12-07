@@ -452,9 +452,9 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
         invite: The invite.
 
     Returns:
-        bool: True when the sender owns the chart, or still manages it and holds every
-            permission offered, and the invitee hasn't blocked or been blocked by the sender or
-            the owner.
+        bool: True when the sender owns the chart, or still manages it, holds every permission
+            offered and doesn't offer manage, and the invitee hasn't blocked or been blocked by
+            the sender or the owner.
     """
     owner = await connection.fetchval(
         "SELECT author FROM charts WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
@@ -475,7 +475,7 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
         invite.chart_id,
         invite.invited_by,
     )
-    if granted is None or "manage" not in granted:
+    if granted is None or "manage" not in granted or "manage" in invite.permissions:
         return False
     return set(invite.permissions) <= set(granted)
 
