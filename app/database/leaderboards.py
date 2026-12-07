@@ -39,7 +39,7 @@ RECORD_COLUMNS = """
     l.id, l.chart_id, l.submitter, l.display_name, l.engine, l.grade,
     l.nperfect, l.ngreat, l.ngood, l.nmiss, l.arcade_score, l.accuracy_score, l.speed,
     l.replay_data_hash, l.replay_config_hash, l.public_chart, l.created_at,
-    c.author AS chart_owner
+    c.storage_owner AS chart_owner
 """
 
 
@@ -64,7 +64,7 @@ class RecordRow(BaseModel):
         replay_config_hash: Replay configuration file hash.
         public_chart: Whether the chart was public, which decides global listing.
         created_at: Submission time.
-        chart_owner: Chart owner id, used in replay file keys.
+        chart_owner: Account the chart's files are stored under, used in replay file keys.
     """
 
     id: int
@@ -393,6 +393,80 @@ async def random_public_records(connection: Connection, count: int) -> list[Reco
         """,
         count,
     )
+
+
+class SkillLevelRow(BaseModel):
+    """An account's records on charts of one level.
+
+    Attributes:
+        level: Chart level.
+        charts: Charts with a record.
+        cleared: Charts cleared.
+        full_combos: Charts full combo'd.
+        all_perfects: Charts all perfect'd.
+    """
+
+    level: int
+    charts: int
+    cleared: int
+    full_combos: int
+    all_perfects: int
+
+
+async def list_skill_levels(
+    connection: Connection, account_id: str, min_speed: float
+) -> list[SkillLevelRow]:
+    """Count an account's records by chart level and result, leaving out deleted charts.
+
+    Args:
+        connection: Database connection.
+        account_id: Submitter's Sonolus id.
+        min_speed: Slowest playback speed whose records count.
+
+    Returns:
+        list[SkillLevelRow]: Counts by level, lowest first.
+    """
+    return await fetch_all(
+        connection,
+        SkillLevelRow,
+        """
+        SELECT FLOOR(c.rating)::integer AS level,
+               COUNT(*) AS charts,
+               COUNT(*) FILTER (WHERE l.grade IN ('pass', 'fullCombo', 'allPerfect')) AS cleared,
+               COUNT(*) FILTER (WHERE l.grade IN ('fullCombo', 'allPerfect')) AS full_combos,
+               COUNT(*) FILTER (WHERE l.grade = 'allPerfect') AS all_perfects
+        FROM leaderboards l
+        JOIN charts c ON c.id = l.chart_id
+        WHERE l.submitter = $1 AND c.deleted_at IS NULL
+          AND COALESCE(l.speed, 1)::double precision >= $2
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        account_id,
+        min_speed,
+    )
+
+
+async def typical_speed(connection: Connection, account_id: str) -> float | None:
+    """Find the median playback speed of an account's records on charts that weren't deleted.
+
+    Args:
+        connection: Database connection.
+        account_id: Submitter's Sonolus id.
+
+    Returns:
+        float | None: The speed, None without records.
+    """
+    speed = await connection.fetchval(
+        """
+        SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY COALESCE(l.speed, 1)::double precision)
+        FROM leaderboards l
+        JOIN charts c ON c.id = l.chart_id
+        WHERE l.submitter = $1 AND c.deleted_at IS NULL
+        """,
+        account_id,
+    )
+    return None if speed is None else float(speed)
 
 
 async def list_account_records(

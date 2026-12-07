@@ -37,7 +37,7 @@ STORAGE_ERRORS = (
 )
 
 CHARTS_QUERY = """
-    SELECT id, author, chart_file_hash, chart_seconds, tags
+    SELECT id, storage_owner, chart_file_hash, chart_seconds, tags
     FROM charts
     WHERE chart_file_hash IS NOT NULL
     ORDER BY id
@@ -75,14 +75,14 @@ class StoredChart:
 
     Attributes:
         chart_id: Chart id.
-        owner: Owner's Sonolus id.
+        storage_owner: Account the chart's files are stored under, the first segment of its keys.
         chart_hash: Level data hash.
         chart_seconds: Time of the last note.
         tags: Official tags now stored.
     """
 
     chart_id: str
-    owner: str
+    storage_owner: str
     chart_hash: str
     chart_seconds: float
     tags: list[str]
@@ -143,7 +143,7 @@ class Scanner:
             bool: Whether the chart uses dynamic stages.
         """
         async with self.slots:
-            key = f"{chart.owner}/{chart.chart_id}/{chart.chart_hash}"
+            key = f"{chart.storage_owner}/{chart.chart_id}/{chart.chart_hash}"
             try:
                 stored = await self.storage.get(key)
             except STORAGE_ERRORS as error:
@@ -180,7 +180,7 @@ async def load_charts(database: Database) -> list[StoredChart]:
     return [
         StoredChart(
             chart_id=row["id"],
-            owner=row["author"],
+            storage_owner=row["storage_owner"],
             chart_hash=row["chart_file_hash"],
             chart_seconds=float(row["chart_seconds"]),
             tags=list(row["tags"]),

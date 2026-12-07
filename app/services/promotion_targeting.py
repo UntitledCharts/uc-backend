@@ -1,7 +1,6 @@
 import math
 import random
 import secrets
-import statistics
 
 from app.database.accounts import AccountRow
 from app.database.promotions import ActivePromotionRow
@@ -46,26 +45,35 @@ def base_show_chance(account: AccountRow, constants: PromotionConstants) -> floa
 
 
 def level_center_and_sigma(
-    levels: list[int], constants: PromotionConstants
+    levels: dict[int, float], constants: PromotionConstants
 ) -> tuple[float, float] | None:
-    """Estimate an account's preferred rating range from opened charts.
+    """Estimate an account's preferred rating range from its level interests.
 
     Args:
-        levels: Ratings of recently opened charts.
+        levels: Decayed interest weight per level.
         constants: Promotion constants.
 
     Returns:
-        tuple[float, float] | None: Center and spread, or None when there is no clear preference.
+        tuple[float, float] | None: Weighted median and spread, or None when there is no clear
+            preference.
     """
-    if len(levels) < constants.min_opens_for_range:
+    ordered = sorted((level, weight) for level, weight in levels.items() if weight > 0)
+    total = sum(weight for _, weight in ordered)
+    if not ordered or total < constants.min_level_weight_for_range:
         return None
-    center = float(statistics.median(levels))
-    ordered = sorted(levels)
-    count = len(ordered)
-    sigma = (ordered[(3 * count) // 4] - ordered[count // 4]) / 1.349
+
+    def quantile(share: float) -> float:
+        cumulative = 0.0
+        for level, weight in ordered:
+            cumulative += weight
+            if cumulative >= share * total:
+                return float(level)
+        return float(ordered[-1][0])
+
+    sigma = (quantile(0.75) - quantile(0.25)) / 1.349
     if sigma > constants.max_range_sigma:
         return None
-    return center, max(constants.min_range_sigma, sigma)
+    return quantile(0.5), max(constants.min_range_sigma, sigma)
 
 
 def relevance(rating: int, center: float, sigma: float, constants: PromotionConstants) -> float:
@@ -107,6 +115,7 @@ def frequency_multiplier(shown: int, constants: PromotionConstants) -> float:
 
 def choose_promotion(
     account: AccountRow | None,
+    levels: dict[int, float],
     active: list[ActivePromotionRow],
     shown_counts: dict[int, int],
     constants: PromotionConstants,
@@ -115,6 +124,7 @@ def choose_promotion(
 
     Args:
         account: Viewing account, None for anonymous viewers.
+        levels: The account's level interests, empty when untracked.
         active: Promotions that can be shown.
         shown_counts: Times each promotion was shown to the account.
         constants: Promotion constants.
@@ -129,7 +139,7 @@ def choose_promotion(
             return None
         return random.choice(active)
     base = base_show_chance(account, constants)
-    preferred = level_center_and_sigma(account.recent_opened_levels or [], constants)
+    preferred = level_center_and_sigma(levels, constants)
     weights = []
     for promotion in active:
         weight = frequency_multiplier(shown_counts.get(promotion.id, 0), constants)

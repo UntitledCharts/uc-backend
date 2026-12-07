@@ -2,6 +2,7 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from app.database.collaborators import lock_account_charts
 from app.database.core import Connection, fetch_all, fetch_one, fetch_value
 
 ACCOUNT_COLUMNS = """
@@ -18,7 +19,8 @@ ACCOUNT_COLUMNS = """
     a.deleted_at,
     a.ad_views,
     a.ad_clicks,
-    a.recent_opened_levels
+    a.follower_count,
+    a.following_count
 """
 
 
@@ -39,7 +41,8 @@ class AccountRow(BaseModel):
         deleted_at: Time the account was marked for deletion.
         ad_views: Promotions shown to the account.
         ad_clicks: Promotions the account opened.
-        recent_opened_levels: Ratings of recently opened charts.
+        follower_count: Accounts following it.
+        following_count: Accounts it follows.
     """
 
     sonolus_id: str
@@ -55,7 +58,8 @@ class AccountRow(BaseModel):
     deleted_at: datetime | None = None
     ad_views: int = 0
     ad_clicks: int = 0
-    recent_opened_levels: list[int] = []
+    follower_count: int = 0
+    following_count: int = 0
 
 
 class AccountStatsRow(BaseModel):
@@ -338,31 +342,6 @@ async def release_upload_cooldown(
     )
 
 
-async def record_opened_level(
-    connection: Connection, sonolus_id: str, rating: int, keep: int
-) -> None:
-    """Remember the rating of a chart the account opened.
-
-    Args:
-        connection: Database connection.
-        sonolus_id: Sonolus account id.
-        rating: Rounded chart rating.
-        keep: Number of ratings kept.
-    """
-    await connection.execute(
-        """
-        UPDATE accounts
-        SET recent_opened_levels = (array_append(recent_opened_levels, $2))[
-            GREATEST(1, cardinality(recent_opened_levels) + 2 - $3):
-        ]
-        WHERE sonolus_id = $1
-        """,
-        sonolus_id,
-        rating,
-        keep,
-    )
-
-
 async def record_ad_view(connection: Connection, sonolus_id: str) -> None:
     """Count a promotion shown to an account.
 
@@ -438,6 +417,16 @@ TOMBSTONED = """
     AND NOT EXISTS (SELECT 1 FROM chart_collaborator_invites ci WHERE ci.sonolus_id = a.sonolus_id)
     AND NOT EXISTS (SELECT 1 FROM account_settings ast WHERE ast.sonolus_id = a.sonolus_id)
     AND NOT EXISTS (SELECT 1 FROM account_badges ab WHERE ab.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follows f WHERE f.follower_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follows f WHERE f.followee_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follow_notices fn WHERE fn.follower_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_follow_notices fn WHERE fn.followee_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_blocks b WHERE b.blocker_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_notification_mutes m WHERE m.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_ownership_offers o WHERE o.from_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM chart_ownership_offers o WHERE o.to_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_interest_state s WHERE s.sonolus_id = a.sonolus_id)
+    AND NOT EXISTS (SELECT 1 FROM account_interests i WHERE i.sonolus_id = a.sonolus_id)
 """
 
 
@@ -490,6 +479,16 @@ async def lock_due_account(connection: Connection, sonolus_id: str, grace_days: 
     )
 
 
+async def lock_account(connection: Connection, sonolus_id: str) -> None:
+    """Lock an account row until the transaction ends.
+
+    Args:
+        connection: Database connection inside a transaction.
+        sonolus_id: Sonolus account id.
+    """
+    await connection.execute("SELECT 1 FROM accounts WHERE sonolus_id = $1 FOR UPDATE", sonolus_id)
+
+
 async def delete_account(
     connection: Connection, sonolus_id: str, grace_days: int | None = None
 ) -> bool:
@@ -527,6 +526,7 @@ async def tombstone_account(connection: Connection, sonolus_id: str) -> None:
         connection: Database connection inside a transaction.
         sonolus_id: Sonolus account id.
     """
+    await lock_account_charts(connection, sonolus_id)
     for statement in (
         "DELETE FROM charts WHERE author = $1",
         "DELETE FROM comments WHERE commenter = $1",
@@ -544,15 +544,55 @@ async def tombstone_account(connection: Connection, sonolus_id: str) -> None:
         "DELETE FROM account_settings WHERE sonolus_id = $1",
         "DELETE FROM account_badges WHERE sonolus_id = $1",
         "DELETE FROM resources WHERE owner_id = $1",
+        "DELETE FROM account_follows WHERE follower_id = $1 OR followee_id = $1",
+        "DELETE FROM account_follow_notices WHERE follower_id = $1 OR followee_id = $1",
+        "DELETE FROM account_blocks WHERE blocker_id = $1",
+        "DELETE FROM chart_notification_mutes WHERE sonolus_id = $1",
+        "DELETE FROM chart_ownership_offers WHERE from_id = $1 OR to_id = $1",
+        "DELETE FROM account_interest_state WHERE sonolus_id = $1",
+        "DELETE FROM account_interests WHERE sonolus_id = $1",
         """
         UPDATE accounts
         SET banned = true, profile_hash = NULL, banner_hash = NULL, description = NULL,
-            recent_opened_levels = '{}', chart_upload_cooldown = NULL,
-            updated_at = CURRENT_TIMESTAMP
+            chart_upload_cooldown = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE sonolus_id = $1
         """,
     ):
         await connection.execute(statement, sonolus_id)
+
+
+async def get_handed_over_charts(connection: Connection, sonolus_id: str) -> list[str]:
+    """List charts the account uploaded but no longer owns, whose files stay under its prefix.
+
+    Args:
+        connection: Database connection.
+        sonolus_id: Sonolus account id.
+
+    Returns:
+        list[str]: Chart ids.
+    """
+    records = await connection.fetch(
+        "SELECT id FROM charts WHERE storage_owner = $1 AND author IS DISTINCT FROM $1", sonolus_id
+    )
+    return [record["id"] for record in records]
+
+
+async def get_received_chart_prefixes(connection: Connection, sonolus_id: str) -> list[str]:
+    """List storage prefixes of charts handed to the account, stored under their uploader.
+
+    Args:
+        connection: Database connection.
+        sonolus_id: Sonolus account id.
+
+    Returns:
+        list[str]: Prefixes like ``{storage owner}/{chart id}/``.
+    """
+    records = await connection.fetch(
+        "SELECT storage_owner || '/' || id || '/' AS prefix FROM charts "
+        "WHERE author = $1 AND storage_owner <> $1",
+        sonolus_id,
+    )
+    return [record["prefix"] for record in records]
 
 
 async def get_replay_prefixes(connection: Connection, sonolus_id: str) -> list[str]:
@@ -563,11 +603,11 @@ async def get_replay_prefixes(connection: Connection, sonolus_id: str) -> list[s
         sonolus_id: Sonolus account id.
 
     Returns:
-        list[str]: Prefixes like ``{chart owner}/{chart id}/replays/{account}/``.
+        list[str]: Prefixes like ``{storage owner}/{chart id}/replays/{account}/``.
     """
     records = await connection.fetch(
         """
-        SELECT DISTINCT c.author || '/' || c.id || '/replays/' || l.submitter || '/' AS prefix
+        SELECT DISTINCT c.storage_owner || '/' || c.id || '/replays/' || l.submitter || '/' AS prefix
         FROM leaderboards l
         JOIN charts c ON c.id = l.chart_id
         WHERE l.submitter = $1 AND c.author <> $1

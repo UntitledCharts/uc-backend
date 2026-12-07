@@ -18,7 +18,7 @@ class ActivePromotionRow(BaseModel):
     Attributes:
         id: Promotion id.
         chart_id: Promoted chart id.
-        chart_rating: Rounded rating of the promoted chart.
+        chart_rating: Level of the promoted chart, its rating rounded down.
     """
 
     id: int
@@ -67,7 +67,7 @@ async def active_promotions(connection: Connection) -> list[ActivePromotionRow]:
         connection,
         ActivePromotionRow,
         f"""
-        SELECT p.id, p.chart_id, ROUND(c.rating)::int AS chart_rating
+        SELECT p.id, p.chart_id, FLOOR(c.rating)::int AS chart_rating
         FROM promotions p
         JOIN charts c ON c.id = p.chart_id
         JOIN accounts a ON a.sonolus_id = c.author

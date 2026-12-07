@@ -273,6 +273,8 @@ class PublicAccount(AccountSummary):
         badges: Badges the account holds.
         created_at: Account creation time.
         pending_deletion: Whether the account is scheduled for deletion.
+        followers: Accounts following it.
+        following: Accounts it follows.
     """
 
     description: str | None = None
@@ -283,6 +285,8 @@ class PublicAccount(AccountSummary):
     badges: list[AccountBadge]
     created_at: datetime | None = None
     pending_deletion: bool
+    followers: int = 0
+    following: int = 0
 
 
 class ChartFiles(Schema):
@@ -325,6 +329,9 @@ class Chart(Schema):
         status: Visibility.
         chart_tier: Staff tier: 0 not picked, 1 staff pick, 2 Spotlight Chart.
         owner: Owning account.
+        credited: Collaborators credited on the chart, earliest first.
+        chart_permissions: The caller's chart permissions, on lists of the caller's own and shared
+            charts only (every one for the owner).
         charter: Free-text charter name.
         like_count: Likes.
         comment_count: Comments, including deleted ones.
@@ -351,6 +358,8 @@ class Chart(Schema):
     status: Literal["PUBLIC", "UNLISTED", "PRIVATE"]
     chart_tier: int
     owner: AccountSummary
+    credited: list[AccountSummary] = []
+    chart_permissions: list[str] | None = None
     charter: str
     like_count: int
     comment_count: int
@@ -428,6 +437,24 @@ class Trends(Schema):
     comments: list[int]
 
 
+class CommentQuote(Schema):
+    """The comment a reply answers.
+
+    Attributes:
+        id: Comment id.
+        author: Its author, None when the account is gone.
+        content: Text, None when deleted unless the viewer may see deleted comments.
+        deleted: Whether it was deleted.
+        blocked: Whether the viewer blocked its author.
+    """
+
+    id: int
+    author: AccountSummary | None = None
+    content: str | None = None
+    deleted: bool
+    blocked: bool = False
+
+
 class Comment(Schema):
     """A comment.
 
@@ -438,6 +465,9 @@ class Comment(Schema):
         content: Text, None when deleted unless the viewer may see deleted comments.
         deleted: Whether the comment was deleted.
         is_own: Whether the viewer wrote it.
+        blocked: Whether the viewer blocked its author; clients collapse it.
+        reply_to: The comment it answers, None when it isn't a reply or that comment is gone.
+        reply_count: Comments answering it.
         created_at: Posting time.
         deleted_at: Deletion time.
     """
@@ -448,8 +478,33 @@ class Comment(Schema):
     content: str | None = None
     deleted: bool
     is_own: bool
+    blocked: bool = False
+    reply_to: CommentQuote | None = None
+    reply_count: int = 0
     created_at: datetime
     deleted_at: datetime | None = None
+
+
+class CommentLocation(Schema):
+    """A comment and the page of its chart's comment list it's on.
+
+    Attributes:
+        comment: The comment.
+        page: Zero-based page.
+    """
+
+    comment: Comment
+    page: int
+
+
+class ChartNotificationSettings(Schema):
+    """Which notifications about one chart the account gets.
+
+    Attributes:
+        notifications: Template to whether it's sent for this chart.
+    """
+
+    notifications: dict[str, bool]
 
 
 class CommentPage(Page[Comment]):
@@ -616,6 +671,20 @@ class Me(Schema):
     upload_cooldown_until: datetime | None = None
 
 
+class ProfileViewer(Schema):
+    """How the logged-in viewer relates to a profile.
+
+    Attributes:
+        following: Whether the viewer follows the account.
+        notify: Whether the viewer hears about its new charts.
+        blocked: Whether the viewer blocked the account.
+    """
+
+    following: bool
+    notify: bool
+    blocked: bool
+
+
 class Profile(Schema):
     """A public profile with its most liked charts.
 
@@ -623,11 +692,161 @@ class Profile(Schema):
         account: Public profile.
         charts: Most liked public charts it owns.
         collaborations: Most liked public charts crediting it as a collaborator.
+        viewer: The viewer's follow and block state, None when logged out or on their own profile.
     """
 
     account: PublicAccount
     charts: list[Chart]
     collaborations: list[Chart]
+    viewer: ProfileViewer | None = None
+
+
+class FollowEntry(Schema):
+    """An account in a follower, following or block list.
+
+    Attributes:
+        account: The account.
+        created_at: When the follow or block started.
+        notify: Whether new charts are announced, only on the caller's own following list.
+    """
+
+    account: TaggedAccount
+    created_at: datetime
+    notify: bool | None = None
+
+
+class FollowState(Schema):
+    """The caller's follow of an account.
+
+    Attributes:
+        following: Whether the caller follows it.
+        notify: Whether the caller hears about its new charts.
+    """
+
+    following: bool
+    notify: bool
+
+
+class InterestShare(Schema):
+    """One interest by its share of the account's activity.
+
+    Attributes:
+        key: Level, difficulty name or account id.
+        share: Share of the kind's weight, 0 to 1.
+    """
+
+    key: str
+    share: float
+
+
+class InterestLift(Schema):
+    """One interest compared with the site average.
+
+    Attributes:
+        key: Tag name or staff tier.
+        lift: How many times more often than average the account engages with it; below 1 for
+            ones it avoids.
+    """
+
+    key: str
+    lift: float
+
+
+class CharterInterest(Schema):
+    """A charter the account engages with.
+
+    Attributes:
+        account: The charter.
+        share: Share of charter weight, 0 to 1.
+    """
+
+    account: AccountSummary
+    share: float
+
+
+class Interests(Schema):
+    """What the site has learned about the caller's taste.
+
+    Attributes:
+        tracking: Whether interests are recorded; while off, nothing here is used.
+        paused: Whether recording is paused because the account holds a staff permission.
+        levels: Favourite levels.
+        difficulties: Favourite difficulties.
+        tags: Tags sought out or avoided the most.
+        tiers: Staff tiers sought out or avoided.
+        charters: Charters engaged with the most.
+    """
+
+    tracking: bool
+    paused: bool
+    levels: list[InterestShare]
+    difficulties: list[InterestShare]
+    tags: list[InterestLift]
+    tiers: list[InterestLift]
+    charters: list[CharterInterest]
+
+
+class SkillLevel(Schema):
+    """Best results on the charts of one level.
+
+    Attributes:
+        level: Chart level.
+        charts: Charts played.
+        cleared: Charts cleared.
+        full_combos: Charts full combo'd.
+        all_perfects: Charts all perfect'd.
+    """
+
+    level: int
+    charts: int
+    cleared: int
+    full_combos: int
+    all_perfects: int
+
+
+class Skill(Schema):
+    """The caller's estimated skill from their best result on each chart.
+
+    Attributes:
+        estimated_level: Highest level with enough charts cleared at it or harder, None before
+            reaching any.
+        typical_speed: Median playback speed, None without results.
+        levels: Results by level.
+    """
+
+    estimated_level: int | None = None
+    typical_speed: float | None = None
+    levels: list[SkillLevel]
+
+
+class HistorySearch(Schema):
+    """A structured search a logged-out browser made.
+
+    Attributes:
+        tag_query: JSON official tag expression, as in the chart listing.
+        min_rating: Lowest level.
+        max_rating: Highest level.
+        difficulty: Difficulty.
+        chart_tiers: Comma-separated staff tiers.
+    """
+
+    tag_query: str | None = Field(default=None, max_length=4000)
+    min_rating: int | None = None
+    max_rating: int | None = None
+    difficulty: Difficulty | None = None
+    chart_tiers: str | None = Field(default=None, max_length=20)
+
+
+class History(Schema):
+    """What a logged-out browser recently looked at, kept on the device.
+
+    Attributes:
+        chart_ids: Charts looked at, oldest first; only the latest ones count.
+        searches: Structured searches, oldest first; only the latest ones count.
+    """
+
+    chart_ids: list[Annotated[str, Field(max_length=64)]] = Field(default=[], max_length=200)
+    searches: list[HistorySearch] = Field(default=[], max_length=100)
 
 
 class AccountSettings(Schema):
@@ -636,10 +855,13 @@ class AccountSettings(Schema):
     Attributes:
         collaboration_invites: Whether others may invite the account to collaborate on charts.
         notifications: Every notification template people may turn off, to whether it's sent.
+        interest_tracking: Whether interests are recorded and used for recommendations and
+            promotions, and skill is shown.
     """
 
     collaboration_invites: bool
     notifications: dict[str, bool] = {}
+    interest_tracking: bool = True
 
 
 class AccountStats(Schema):
@@ -748,10 +970,12 @@ class ScopeInfo(Schema):
     Attributes:
         scope: Scope name.
         description: What the scope allows.
+        parent: Scope this one only works alongside, None for a top-level scope.
     """
 
     scope: str
     description: str
+    parent: str | None = None
 
 
 class OAuthAuthorization(Schema):
@@ -797,8 +1021,10 @@ class CollaboratorInvite(Schema):
         chart_title: Chart title.
         account_id: Invited account.
         permissions: Offered permissions.
-        invited_by: Inviting account.
+        inviter: Inviting account, None when it's gone or was the admin key.
+        jacket: Chart jacket URL.
         created_at: Invite time.
+        expires_at: When the invite stops working.
     """
 
     id: UUID
@@ -806,8 +1032,32 @@ class CollaboratorInvite(Schema):
     chart_title: str
     account_id: str
     permissions: list[str]
-    invited_by: str | None = None
+    inviter: AccountSummary | None = None
+    jacket: str
     created_at: datetime
+    expires_at: datetime
+
+
+class OwnershipOffer(Schema):
+    """A pending offer to take over a chart.
+
+    Attributes:
+        chart_id: Chart id.
+        chart_title: Chart title.
+        jacket: Chart jacket URL.
+        owner: Owner offering the chart.
+        account_id: Collaborator offered the chart.
+        created_at: Offer time.
+        expires_at: When the offer stops working.
+    """
+
+    chart_id: str
+    chart_title: str
+    jacket: str
+    owner: AccountSummary
+    account_id: str
+    created_at: datetime
+    expires_at: datetime
 
 
 class CollaboratorList(Schema):

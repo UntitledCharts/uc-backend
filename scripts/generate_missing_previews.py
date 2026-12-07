@@ -59,9 +59,7 @@ TARGETS = """
 COUNT_QUERY = (
     f"SELECT count(*) AS total, count(*) FILTER (WHERE c.status = 'PUBLIC') AS public {TARGETS}"
 )
-PAGE_QUERY = (
-    f"SELECT c.id, c.author, c.music_file_hash {TARGETS} AND c.id > $1 ORDER BY c.id LIMIT $2"
-)
+PAGE_QUERY = f"SELECT c.id, c.storage_owner, c.music_file_hash {TARGETS} AND c.id > $1 ORDER BY c.id LIMIT $2"
 UPDATE_QUERY = """
     UPDATE charts SET preview_file_hash = $2
     WHERE id = $1 AND preview_file_hash IS NULL AND music_file_hash = $3
@@ -137,12 +135,12 @@ class Target:
 
     Attributes:
         chart_id: Chart id.
-        owner: Owner's Sonolus id, the first segment of the chart's storage keys.
+        storage_owner: Account the chart's files are stored under, the first segment of its keys.
         music_hash: SHA-1 of the music file.
     """
 
     chart_id: str
-    owner: str
+    storage_owner: str
     music_hash: str
 
 
@@ -449,7 +447,7 @@ async def make_preview(run: Run, target: Target) -> tuple[bytes, str]:
     Returns:
         tuple[bytes, str]: The preview and its SHA-1 hex digest.
     """
-    key = f"{target.owner}/{target.chart_id}/{target.music_hash}"
+    key = f"{target.storage_owner}/{target.chart_id}/{target.music_hash}"
     loop = asyncio.get_running_loop()
     music, total = await download_head(run, key)
     preview, digest = await loop.run_in_executor(run.executor, cut, run.ffmpeg, music, run.workdir)
@@ -475,7 +473,7 @@ async def store_preview(run: Run, target: Target, preview: bytes, digest: str) -
     Returns:
         str | None: Why the chart was skipped, or None when the preview was referenced.
     """
-    key = f"{target.owner}/{target.chart_id}/{digest}"
+    key = f"{target.storage_owner}/{target.chart_id}/{digest}"
     try:
         await run.storage.put(key, preview, CONTENT_TYPE)
     except STORAGE_ERRORS as error:
@@ -573,7 +571,7 @@ async def produce(
         for row in rows:
             if run.stop.is_set():
                 break
-            await queue.put(Target(row["id"], row["author"], row["music_file_hash"]))
+            await queue.put(Target(row["id"], row["storage_owner"], row["music_file_hash"]))
         last_id = rows[-1]["id"]
         if remaining is not None:
             remaining -= len(rows)

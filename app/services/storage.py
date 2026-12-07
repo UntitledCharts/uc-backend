@@ -179,18 +179,19 @@ class Storage:
             )
         return keys
 
-    async def delete_prefix(self, prefix: str) -> int:
+    async def delete_prefix(self, prefix: str, keep: tuple[str, ...] = ()) -> int:
         """Delete every file under a prefix.
 
         Args:
             prefix: Key prefix; must not be empty.
+            keep: Prefixes inside it whose files stay.
 
         Returns:
             int: Number of files deleted.
         """
         if not prefix:
             raise ValueError("refusing to delete an empty prefix")
-        keys = await self.list_keys(prefix)
+        keys = [key for key in await self.list_keys(prefix) if not key.startswith(keep)]
         await self.delete_keys(keys)
         return len(keys)
 
@@ -205,13 +206,14 @@ class Storage:
         except (StorageError, BotoCoreError, ClientError) as error:
             logger.warning("leftover files after cleanup: %s", error)
 
-    async def discard_prefix(self, prefix: str) -> None:
+    async def discard_prefix(self, prefix: str, keep: tuple[str, ...] = ()) -> None:
         """Delete every file under a prefix, logging failures instead of raising them.
 
         Args:
             prefix: Key prefix; must not be empty.
+            keep: Prefixes inside it whose files stay.
         """
         try:
-            await self.delete_prefix(prefix)
+            await self.delete_prefix(prefix, keep)
         except (StorageError, BotoCoreError, ClientError) as error:
             logger.warning("leftover files under %s after cleanup: %s", prefix, error)

@@ -71,6 +71,26 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION track_elevation_periods() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    target_id text := CASE WHEN TG_OP = 'INSERT' THEN NEW.sonolus_id ELSE OLD.sonolus_id END;
+BEGIN
+    PERFORM 1 FROM accounts WHERE sonolus_id = target_id FOR NO KEY UPDATE;
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO account_elevation_periods (sonolus_id, started_at)
+        SELECT NEW.sonolus_id, CURRENT_TIMESTAMP
+        WHERE EXISTS (SELECT 1 FROM accounts WHERE sonolus_id = NEW.sonolus_id)
+        ON CONFLICT (sonolus_id) WHERE ended_at IS NULL DO NOTHING;
+    ELSIF NOT EXISTS (SELECT 1 FROM account_permissions WHERE sonolus_id = OLD.sonolus_id) THEN
+        UPDATE account_elevation_periods SET ended_at = CURRENT_TIMESTAMP
+        WHERE sonolus_id = OLD.sonolus_id AND ended_at IS NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
 CREATE FUNCTION update_comment_count() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -91,6 +111,28 @@ BEGIN
 
     END IF;
 
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION update_follow_counts() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    change integer := CASE WHEN TG_OP = 'INSERT' THEN 1 ELSE -1 END;
+BEGIN
+    UPDATE accounts a
+    SET follower_count = GREATEST(a.follower_count + change * c.followers, 0),
+        following_count = GREATEST(a.following_count + change * c.following, 0)
+    FROM (
+        SELECT id, SUM(followers) AS followers, SUM(following) AS following FROM (
+            SELECT followee_id AS id, 1 AS followers, 0 AS following FROM changed
+            UNION ALL
+            SELECT follower_id, 0, 1 FROM changed
+        ) edges
+        GROUP BY id
+    ) c
+    WHERE a.sonolus_id = c.id;
     RETURN NULL;
 END;
 $$;
@@ -147,6 +189,13 @@ CREATE TABLE account_badges (
     CONSTRAINT account_badges_level_check CHECK ((level >= 1))
 );
 
+CREATE TABLE account_blocks (
+    blocker_id text NOT NULL,
+    blocked_id text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT account_blocks_not_self CHECK ((blocker_id <> blocked_id))
+);
+
 CREATE TABLE account_connections (
     sonolus_id text NOT NULL,
     provider text NOT NULL,
@@ -157,6 +206,52 @@ CREATE TABLE account_connections (
     token_expires_at timestamp with time zone,
     linked_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT account_connections_provider_check CHECK ((provider = ANY (ARRAY['discord'::text, 'google'::text])))
+);
+
+CREATE TABLE account_elevation_periods (
+    id bigint NOT NULL,
+    sonolus_id text NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    ended_at timestamp with time zone
+);
+
+ALTER TABLE account_elevation_periods ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME account_elevation_periods_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+CREATE TABLE account_follow_notices (
+    follower_id text NOT NULL,
+    followee_id text NOT NULL
+);
+
+CREATE TABLE account_follows (
+    follower_id text NOT NULL,
+    followee_id text NOT NULL,
+    notify boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT account_follows_not_self CHECK ((follower_id <> followee_id))
+);
+
+CREATE TABLE account_interest_state (
+    sonolus_id text NOT NULL,
+    clock double precision DEFAULT 0 NOT NULL,
+    seen double precision DEFAULT 0 NOT NULL,
+    reviewed_seen double precision DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE account_interests (
+    sonolus_id text NOT NULL,
+    kind text NOT NULL,
+    key text NOT NULL,
+    score double precision NOT NULL,
+    clock double precision NOT NULL,
+    CONSTRAINT account_interests_kind_check CHECK ((kind = ANY (ARRAY['tag'::text, 'level'::text, 'difficulty'::text, 'charter'::text, 'tier'::text])))
 );
 
 CREATE TABLE account_permissions (
@@ -188,7 +283,8 @@ CREATE TABLE accounts (
     deleted_at timestamp with time zone,
     ad_views bigint DEFAULT 0 NOT NULL,
     ad_clicks bigint DEFAULT 0 NOT NULL,
-    recent_opened_levels integer[] DEFAULT '{}'::integer[] NOT NULL
+    follower_count integer DEFAULT 0 NOT NULL,
+    following_count integer DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE chart_collaborator_invites (
@@ -214,6 +310,26 @@ CREATE TABLE chart_likes (
     chart_id text NOT NULL,
     sonolus_id text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE chart_notification_mutes (
+    sonolus_id text NOT NULL,
+    chart_id text NOT NULL,
+    template text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE chart_ownership_offers (
+    chart_id text NOT NULL,
+    from_id text NOT NULL,
+    to_id text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE chart_related (
+    chart_id text NOT NULL,
+    related_id text NOT NULL,
+    score double precision NOT NULL
 );
 
 CREATE TABLE chart_reviews (
@@ -281,6 +397,10 @@ CREATE TABLE charts (
     difficulty text,
     chart_tier integer DEFAULT 0 NOT NULL,
     notice text,
+    storage_owner text NOT NULL,
+    release_announced boolean DEFAULT false NOT NULL,
+    schedule_announced boolean DEFAULT false NOT NULL,
+    release_notice_due timestamp with time zone,
     CONSTRAINT charts_difficulty_check CHECK ((difficulty = ANY (ARRAY['other'::text, 'append'::text, 'master'::text, 'expert'::text, 'hard'::text, 'normal'::text, 'easy'::text])))
 );
 
@@ -290,7 +410,8 @@ CREATE TABLE comments (
     content text NOT NULL,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
     deleted_at timestamp with time zone,
-    chart_id text
+    chart_id text,
+    reply_to_id integer
 );
 
 CREATE SEQUENCE comments_id_seq
@@ -311,6 +432,11 @@ CREATE TABLE external_login_ids (
     id_key text NOT NULL,
     session_key text,
     expires_at timestamp with time zone DEFAULT (CURRENT_TIMESTAMP + '00:05:00'::interval)
+);
+
+CREATE TABLE job_runs (
+    job text NOT NULL,
+    ran_at timestamp with time zone NOT NULL
 );
 
 CREATE TABLE leaderboards (
@@ -353,6 +479,8 @@ CREATE TABLE notifications (
     template text,
     params jsonb DEFAULT '{}'::jsonb NOT NULL,
     severity text DEFAULT 'moderate'::text NOT NULL,
+    group_key text,
+    read_at timestamp with time zone,
     CONSTRAINT notifications_severity_check CHECK ((severity = ANY (ARRAY['critical'::text, 'important'::text, 'moderate'::text, 'informational'::text]))),
     CONSTRAINT notifications_title_check CHECK (((template IS NOT NULL) OR (title IS NOT NULL)))
 );
@@ -512,6 +640,12 @@ CREATE TABLE sessions (
     CONSTRAINT sessions_type_check CHECK ((type = ANY (ARRAY['game'::text, 'website'::text])))
 );
 
+CREATE TABLE site_shares (
+    kind text NOT NULL,
+    key text NOT NULL,
+    share double precision NOT NULL
+);
+
 CREATE TABLE spotlight_nominations (
     chart_id text NOT NULL,
     nominator_id text NOT NULL,
@@ -556,11 +690,29 @@ ALTER TABLE ONLY staff_actions ALTER COLUMN id SET DEFAULT nextval('staff_action
 ALTER TABLE ONLY account_badges
     ADD CONSTRAINT account_badges_pkey PRIMARY KEY (sonolus_id, badge);
 
+ALTER TABLE ONLY account_blocks
+    ADD CONSTRAINT account_blocks_pkey PRIMARY KEY (blocker_id, blocked_id);
+
 ALTER TABLE ONLY account_connections
     ADD CONSTRAINT account_connections_pkey PRIMARY KEY (sonolus_id, provider);
 
 ALTER TABLE ONLY account_connections
     ADD CONSTRAINT account_connections_provider_provider_user_id_key UNIQUE (provider, provider_user_id);
+
+ALTER TABLE ONLY account_elevation_periods
+    ADD CONSTRAINT account_elevation_periods_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY account_follow_notices
+    ADD CONSTRAINT account_follow_notices_pkey PRIMARY KEY (follower_id, followee_id);
+
+ALTER TABLE ONLY account_follows
+    ADD CONSTRAINT account_follows_pkey PRIMARY KEY (follower_id, followee_id);
+
+ALTER TABLE ONLY account_interest_state
+    ADD CONSTRAINT account_interest_state_pkey PRIMARY KEY (sonolus_id);
+
+ALTER TABLE ONLY account_interests
+    ADD CONSTRAINT account_interests_pkey PRIMARY KEY (sonolus_id, kind, key);
 
 ALTER TABLE ONLY account_permissions
     ADD CONSTRAINT account_permissions_pkey PRIMARY KEY (sonolus_id, permission);
@@ -583,6 +735,15 @@ ALTER TABLE ONLY chart_collaborators
 ALTER TABLE ONLY chart_likes
     ADD CONSTRAINT chart_likes_pkey PRIMARY KEY (chart_id, sonolus_id);
 
+ALTER TABLE ONLY chart_notification_mutes
+    ADD CONSTRAINT chart_notification_mutes_pkey PRIMARY KEY (sonolus_id, chart_id, template);
+
+ALTER TABLE ONLY chart_ownership_offers
+    ADD CONSTRAINT chart_ownership_offers_pkey PRIMARY KEY (chart_id);
+
+ALTER TABLE ONLY chart_related
+    ADD CONSTRAINT chart_related_pkey PRIMARY KEY (chart_id, related_id);
+
 ALTER TABLE ONLY chart_reviews
     ADD CONSTRAINT chart_reviews_pkey PRIMARY KEY (chart_id, revision, reviewer_id);
 
@@ -603,6 +764,9 @@ ALTER TABLE ONLY database_info
 
 ALTER TABLE ONLY external_login_ids
     ADD CONSTRAINT external_login_ids_pkey PRIMARY KEY (id_key);
+
+ALTER TABLE ONLY job_runs
+    ADD CONSTRAINT job_runs_pkey PRIMARY KEY (job);
 
 ALTER TABLE ONLY leaderboards
     ADD CONSTRAINT leaderboards_pkey PRIMARY KEY (id);
@@ -652,6 +816,9 @@ ALTER TABLE ONLY sessions
 ALTER TABLE ONLY sessions
     ADD CONSTRAINT sessions_token_hash_key UNIQUE (token_hash);
 
+ALTER TABLE ONLY site_shares
+    ADD CONSTRAINT site_shares_pkey PRIMARY KEY (kind, key);
+
 ALTER TABLE ONLY spotlight_nominations
     ADD CONSTRAINT spotlight_nominations_pkey PRIMARY KEY (chart_id, removal, nominator_id);
 
@@ -659,6 +826,20 @@ ALTER TABLE ONLY staff_actions
     ADD CONSTRAINT staff_actions_pkey PRIMARY KEY (id);
 
 CREATE INDEX idx_account_badges_granted_by ON account_badges USING btree (granted_by);
+
+CREATE INDEX idx_account_blocks_blocked ON account_blocks USING btree (blocked_id);
+
+CREATE INDEX idx_account_blocks_blocker_created ON account_blocks USING btree (blocker_id, created_at DESC);
+
+CREATE INDEX idx_account_elevation_periods_account ON account_elevation_periods USING btree (sonolus_id, started_at);
+
+CREATE UNIQUE INDEX idx_account_elevation_periods_open ON account_elevation_periods USING btree (sonolus_id) WHERE (ended_at IS NULL);
+
+CREATE INDEX idx_account_follow_notices_followee ON account_follow_notices USING btree (followee_id);
+
+CREATE INDEX idx_account_follows_followee ON account_follows USING btree (followee_id, created_at DESC, follower_id) INCLUDE (notify);
+
+CREATE INDEX idx_account_follows_follower ON account_follows USING btree (follower_id, created_at DESC, followee_id) INCLUDE (notify);
 
 CREATE INDEX idx_account_permissions_granted_by ON account_permissions USING btree (granted_by);
 
@@ -678,7 +859,17 @@ CREATE INDEX idx_chart_likes_chart ON chart_likes USING btree (chart_id);
 
 CREATE INDEX idx_chart_likes_chart_created ON chart_likes USING btree (chart_id, created_at DESC);
 
+CREATE INDEX idx_chart_likes_created_at ON chart_likes USING btree (created_at);
+
 CREATE INDEX idx_chart_likes_user ON chart_likes USING btree (sonolus_id);
+
+CREATE INDEX idx_chart_notification_mutes_chart ON chart_notification_mutes USING btree (chart_id);
+
+CREATE INDEX idx_chart_ownership_offers_from ON chart_ownership_offers USING btree (from_id);
+
+CREATE INDEX idx_chart_ownership_offers_to ON chart_ownership_offers USING btree (to_id);
+
+CREATE INDEX idx_chart_related_related ON chart_related USING btree (related_id);
 
 CREATE INDEX idx_chart_reviews_reviewer ON chart_reviews USING btree (reviewer_id);
 
@@ -698,6 +889,8 @@ CREATE INDEX idx_charts_deleted_at ON charts USING btree (deleted_at) WHERE (del
 
 CREATE INDEX idx_charts_description_trgm ON charts USING gin (lower(description) gin_trgm_ops);
 
+CREATE INDEX idx_charts_handed_over ON charts USING btree (storage_owner) WHERE (storage_owner IS DISTINCT FROM author);
+
 CREATE INDEX idx_charts_like_count ON charts USING btree (like_count DESC);
 
 CREATE INDEX idx_charts_public_log_like_score ON charts USING btree (log_like_score DESC) WHERE ((status = 'PUBLIC'::chart_status) AND (deleted_at IS NULL));
@@ -705,6 +898,8 @@ CREATE INDEX idx_charts_public_log_like_score ON charts USING btree (log_like_sc
 CREATE INDEX idx_charts_published_at ON charts USING btree (published_at DESC);
 
 CREATE INDEX idx_charts_rating ON charts USING btree (rating);
+
+CREATE INDEX idx_charts_release_notice_due ON charts USING btree (release_notice_due) WHERE (release_notice_due IS NOT NULL);
 
 CREATE INDEX idx_charts_scheduled_publish ON charts USING btree (scheduled_publish) WHERE (scheduled_publish IS NOT NULL);
 
@@ -722,6 +917,10 @@ CREATE INDEX idx_comments_chart_id ON comments USING btree (chart_id);
 
 CREATE INDEX idx_comments_commenter ON comments USING btree (commenter);
 
+CREATE INDEX idx_comments_created_at ON comments USING btree (created_at);
+
+CREATE INDEX idx_comments_reply_to ON comments USING btree (reply_to_id, created_at DESC) WHERE (reply_to_id IS NOT NULL);
+
 CREATE INDEX idx_expires_at ON external_login_ids USING btree (expires_at);
 
 CREATE INDEX idx_leaderboards_chart_id ON leaderboards USING btree (chart_id);
@@ -731,6 +930,10 @@ CREATE INDEX idx_leaderboards_chart_score ON leaderboards USING btree (chart_id,
 CREATE INDEX idx_leaderboards_public_created_at ON leaderboards USING btree (created_at DESC) WHERE public_chart;
 
 CREATE INDEX idx_leaderboards_submitter ON leaderboards USING btree (submitter);
+
+CREATE UNIQUE INDEX idx_notifications_open_group ON notifications USING btree (user_id, group_key) WHERE ((group_key IS NOT NULL) AND (is_read IS NOT TRUE));
+
+CREATE INDEX idx_notifications_social_age ON notifications USING btree (COALESCE(read_at, created_at)) WHERE (template = ANY (ARRAY['chart_comment'::text, 'comment_reply'::text, 'followed_published'::text, 'followed_scheduled'::text, 'new_follower'::text]));
 
 CREATE INDEX idx_notifications_unread_critical ON notifications USING btree (user_id) WHERE ((NOT COALESCE(is_read, false)) AND (severity = 'critical'::text));
 
@@ -789,7 +992,13 @@ CREATE TRIGGER trg_chart_credit_search BEFORE INSERT OR UPDATE OF chart_author, 
 
 CREATE TRIGGER trg_collaborator_credit_search AFTER INSERT OR DELETE OR UPDATE OF chart_id, permissions ON chart_collaborators FOR EACH ROW EXECUTE FUNCTION refresh_collaborator_credit_search();
 
+CREATE TRIGGER trg_track_elevation_periods AFTER INSERT OR DELETE ON account_permissions FOR EACH ROW EXECUTE FUNCTION track_elevation_periods();
+
 CREATE TRIGGER trg_update_comment_count AFTER INSERT OR DELETE ON comments FOR EACH ROW EXECUTE FUNCTION update_comment_count();
+
+CREATE TRIGGER trg_follow_counts_insert AFTER INSERT ON account_follows REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION update_follow_counts();
+
+CREATE TRIGGER trg_follow_counts_delete AFTER DELETE ON account_follows REFERENCING OLD TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION update_follow_counts();
 
 CREATE TRIGGER trg_update_like_count AFTER INSERT OR DELETE ON chart_likes FOR EACH ROW EXECUTE FUNCTION update_like_count();
 
@@ -799,8 +1008,35 @@ ALTER TABLE ONLY account_badges
 ALTER TABLE ONLY account_badges
     ADD CONSTRAINT account_badges_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY account_blocks
+    ADD CONSTRAINT account_blocks_blocked_id_fkey FOREIGN KEY (blocked_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_blocks
+    ADD CONSTRAINT account_blocks_blocker_id_fkey FOREIGN KEY (blocker_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY account_connections
     ADD CONSTRAINT account_connections_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_elevation_periods
+    ADD CONSTRAINT account_elevation_periods_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_follow_notices
+    ADD CONSTRAINT account_follow_notices_followee_id_fkey FOREIGN KEY (followee_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_follow_notices
+    ADD CONSTRAINT account_follow_notices_follower_id_fkey FOREIGN KEY (follower_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_follows
+    ADD CONSTRAINT account_follows_followee_id_fkey FOREIGN KEY (followee_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_follows
+    ADD CONSTRAINT account_follows_follower_id_fkey FOREIGN KEY (follower_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_interest_state
+    ADD CONSTRAINT account_interest_state_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY account_interests
+    ADD CONSTRAINT account_interests_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY account_permissions
     ADD CONSTRAINT account_permissions_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES accounts(sonolus_id) ON DELETE SET NULL;
@@ -835,6 +1071,27 @@ ALTER TABLE ONLY chart_likes
 ALTER TABLE ONLY chart_likes
     ADD CONSTRAINT chart_likes_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY chart_notification_mutes
+    ADD CONSTRAINT chart_notification_mutes_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_notification_mutes
+    ADD CONSTRAINT chart_notification_mutes_sonolus_id_fkey FOREIGN KEY (sonolus_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_ownership_offers
+    ADD CONSTRAINT chart_ownership_offers_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_ownership_offers
+    ADD CONSTRAINT chart_ownership_offers_from_id_fkey FOREIGN KEY (from_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_ownership_offers
+    ADD CONSTRAINT chart_ownership_offers_to_id_fkey FOREIGN KEY (to_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_related
+    ADD CONSTRAINT chart_related_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY chart_related
+    ADD CONSTRAINT chart_related_related_id_fkey FOREIGN KEY (related_id) REFERENCES charts(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY chart_reviews
     ADD CONSTRAINT chart_reviews_reviewer_id_fkey FOREIGN KEY (reviewer_id) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
 
@@ -858,6 +1115,9 @@ ALTER TABLE ONLY comments
 
 ALTER TABLE ONLY comments
     ADD CONSTRAINT comments_commenter_fkey FOREIGN KEY (commenter) REFERENCES accounts(sonolus_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY comments
+    ADD CONSTRAINT comments_reply_to_id_fkey FOREIGN KEY (reply_to_id) REFERENCES comments(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY leaderboards
     ADD CONSTRAINT leaderboards_chart_id_fkey FOREIGN KEY (chart_id) REFERENCES charts(id) ON DELETE CASCADE;

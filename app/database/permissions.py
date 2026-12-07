@@ -81,13 +81,25 @@ async def list_grants(connection: Connection, sonolus_id: str) -> list[Permissio
     )
 
 
+async def _lock_account(connection: Connection, sonolus_id: str) -> None:
+    """Lock an account's row until the transaction ends.
+
+    Args:
+        connection: Database connection inside a transaction.
+        sonolus_id: Account id.
+    """
+    await connection.execute(
+        "SELECT 1 FROM accounts WHERE sonolus_id = $1 FOR NO KEY UPDATE", sonolus_id
+    )
+
+
 async def grant_permission(
     connection: Connection, sonolus_id: str, permission: str, granted_by: str | None
 ) -> bool:
-    """Grant a staff permission.
+    """Grant a staff permission, locking the account first like account purges do.
 
     Args:
-        connection: Database connection.
+        connection: Database connection inside a transaction.
         sonolus_id: Account id.
         permission: Permission name.
         granted_by: Granting account, or None for the admin key.
@@ -95,6 +107,7 @@ async def grant_permission(
     Returns:
         bool: Whether the permission was newly granted.
     """
+    await _lock_account(connection, sonolus_id)
     inserted = await fetch_value(
         connection,
         """
@@ -111,16 +124,17 @@ async def grant_permission(
 
 
 async def revoke_permission(connection: Connection, sonolus_id: str, permission: str) -> bool:
-    """Revoke a staff permission.
+    """Revoke a staff permission, locking the account first like account purges do.
 
     Args:
-        connection: Database connection.
+        connection: Database connection inside a transaction.
         sonolus_id: Account id.
         permission: Permission name.
 
     Returns:
         bool: Whether the account held the permission.
     """
+    await _lock_account(connection, sonolus_id)
     deleted = await fetch_value(
         connection,
         "DELETE FROM account_permissions WHERE sonolus_id = $1 AND permission = $2 RETURNING true",

@@ -4,7 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.database.core import Connection, fetch_all, fetch_one
+from app.database.core import Connection, fetch_all, fetch_one, fetch_value
+from app.database.social import blocked_either_way
 
 
 class CollaboratorRow(BaseModel):
@@ -39,7 +40,12 @@ class InviteRow(BaseModel):
         sonolus_id: Invited account id.
         permissions: Chart permissions offered.
         invited_by: Inviting account id.
+        inviter_username: Inviting account's display name.
+        inviter_handle: Inviting account's handle.
+        storage_owner: Account the chart's files are stored under.
+        jacket_file_hash: Chart jacket hash.
         created_at: Invite time.
+        expires_at: When the invite stops working.
     """
 
     id: UUID
@@ -48,7 +54,33 @@ class InviteRow(BaseModel):
     sonolus_id: str
     permissions: list[str]
     invited_by: str | None = None
+    inviter_username: str | None = None
+    inviter_handle: int | None = None
+    storage_owner: str
+    jacket_file_hash: str
     created_at: datetime
+    expires_at: datetime
+
+
+def _invite_select(source: str, expiry: str) -> str:
+    """Select invites with their chart and inviter.
+
+    Args:
+        source: Invite table or CTE, aliased i.
+        expiry: Placeholder of the expiry days parameter.
+
+    Returns:
+        str: The query start, up to WHERE.
+    """
+    return f"""
+        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by,
+               ia.sonolus_username AS inviter_username, ia.sonolus_handle AS inviter_handle,
+               c.storage_owner, c.jacket_file_hash, i.created_at,
+               i.created_at + make_interval(days => {expiry}) AS expires_at
+        FROM {source} i
+        JOIN charts c ON c.id = i.chart_id
+        LEFT JOIN accounts ia ON ia.sonolus_id = i.invited_by AND ia.deleted_at IS NULL
+    """
 
 
 async def get_collaborator(
@@ -215,6 +247,56 @@ async def create_invite(
     return record["id"], bool(record["created"]), record["expires_at"]
 
 
+async def lock_chart_members(connection: Connection, chart_id: str) -> str | None:
+    """Lock a chart's row against other member changes until the transaction ends.
+
+    Rows that reference the chart can still be inserted meanwhile.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        str | None: The chart's owner, None when there is no such chart.
+    """
+    return await fetch_value(
+        connection, "SELECT author FROM charts WHERE id = $1 FOR NO KEY UPDATE", chart_id
+    )
+
+
+async def count_members(
+    connection: Connection, chart_id: str, expiry_days: int, excluding: str
+) -> int:
+    """Count a chart's collaborators and live invites, leaving one account out.
+
+    Args:
+        connection: Database connection.
+        chart_id: Chart id.
+        expiry_days: Days an invite works for.
+        excluding: Account whose collaboration or invite is left out.
+
+    Returns:
+        int: The count.
+    """
+    return int(
+        await fetch_value(
+            connection,
+            """
+            SELECT (
+                SELECT COUNT(*) FROM chart_collaborators WHERE chart_id = $1 AND sonolus_id <> $3
+            ) + (
+                SELECT COUNT(*) FROM chart_collaborator_invites
+                WHERE chart_id = $1 AND sonolus_id <> $3
+                  AND created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
+            )
+            """,
+            chart_id,
+            expiry_days,
+            excluding,
+        )
+    )
+
+
 async def list_invites_for_account(
     connection: Connection, sonolus_id: str, expiry_days: int
 ) -> list[InviteRow]:
@@ -231,9 +313,8 @@ async def list_invites_for_account(
     return await fetch_all(
         connection,
         InviteRow,
-        """
-        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
-        FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
+        _invite_select("chart_collaborator_invites", "$2")
+        + """
         WHERE i.sonolus_id = $1 AND c.deleted_at IS NULL AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
@@ -258,14 +339,28 @@ async def list_invites_for_chart(
     return await fetch_all(
         connection,
         InviteRow,
-        """
-        SELECT i.id, i.chart_id, c.title AS chart_title, i.sonolus_id, i.permissions, i.invited_by, i.created_at
-        FROM chart_collaborator_invites i JOIN charts c ON c.id = i.chart_id
+        _invite_select("chart_collaborator_invites", "$2")
+        + """
         WHERE i.chart_id = $1 AND i.created_at > CURRENT_TIMESTAMP - make_interval(days => $2)
         ORDER BY i.created_at DESC
         """,
         chart_id,
         expiry_days,
+    )
+
+
+async def invite_chart(connection: Connection, invite_id: UUID) -> str | None:
+    """Find which chart an invite is for, without locking it.
+
+    Args:
+        connection: Database connection.
+        invite_id: Invite id.
+
+    Returns:
+        str | None: The chart id, or None when there is no such invite.
+    """
+    return await fetch_value(
+        connection, "SELECT chart_id FROM chart_collaborator_invites WHERE id = $1", invite_id
     )
 
 
@@ -290,9 +385,10 @@ async def take_invite(
         WITH taken AS (
             DELETE FROM chart_collaborator_invites WHERE id = $1 AND sonolus_id = $2 RETURNING *
         )
-        SELECT t.id, t.chart_id, c.title AS chart_title, t.sonolus_id, t.permissions, t.invited_by, t.created_at
-        FROM taken t JOIN charts c ON c.id = t.chart_id
-        WHERE t.created_at > CURRENT_TIMESTAMP - make_interval(days => $3)
+        """
+        + _invite_select("taken", "$3")
+        + """
+        WHERE i.created_at > CURRENT_TIMESTAMP - make_interval(days => $3)
         """,
         invite_id,
         sonolus_id,
@@ -356,8 +452,9 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
         invite: The invite.
 
     Returns:
-        bool: True when the sender owns the chart, or still manages it and holds every
-            permission offered.
+        bool: True when the sender owns the chart, or still manages it, holds every permission
+            offered and doesn't offer manage, and the invitee hasn't blocked or been blocked by
+            the sender or the owner.
     """
     owner = await connection.fetchval(
         "SELECT author FROM charts WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
@@ -365,6 +462,9 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
     )
     if owner is None or invite.invited_by is None:
         return False
+    for other in {owner, invite.invited_by}:
+        if await blocked_either_way(connection, invite.sonolus_id, other):
+            return False
     if invite.invited_by == owner:
         return True
     granted: list[str] | None = await connection.fetchval(
@@ -375,9 +475,26 @@ async def invite_still_valid(connection: Connection, invite: InviteRow) -> bool:
         invite.chart_id,
         invite.invited_by,
     )
-    if granted is None or "manage" not in granted:
+    if granted is None or "manage" not in granted or "manage" in invite.permissions:
         return False
     return set(invite.permissions) <= set(granted)
+
+
+async def lock_account_charts(connection: Connection, sonolus_id: str) -> None:
+    """Lock every chart an account collaborates on, in id order, before removing it from them.
+
+    Args:
+        connection: Database connection inside a transaction.
+        sonolus_id: Account id.
+    """
+    await connection.execute(
+        """
+        SELECT 1 FROM charts
+        WHERE id IN (SELECT chart_id FROM chart_collaborators WHERE sonolus_id = $1)
+        ORDER BY id FOR NO KEY UPDATE
+        """,
+        sonolus_id,
+    )
 
 
 async def take_all_for_account(connection: Connection, sonolus_id: str) -> str | None:
@@ -391,6 +508,7 @@ async def take_all_for_account(connection: Connection, sonolus_id: str) -> str |
         str | None: JSON snapshot of what was removed, for restoring it later, or None when the
             account had nothing.
     """
+    await lock_account_charts(connection, sonolus_id)
     collaborations = await connection.fetch(
         """
         DELETE FROM chart_collaborators WHERE sonolus_id = $1
@@ -434,7 +552,8 @@ async def take_all_for_account(connection: Connection, sonolus_id: str) -> str |
 async def restore_for_account(connection: Connection, sonolus_id: str, snapshot: str) -> int:
     """Put back collaborations and invites removed by take_all_for_account.
 
-    Charts that no longer exist are skipped, and nothing already present is overwritten.
+    Charts that no longer exist are skipped, and nothing already present is overwritten. The
+    collaborator limit doesn't apply: the account gets back the places it had.
 
     Args:
         connection: Database connection inside a transaction.
@@ -445,6 +564,10 @@ async def restore_for_account(connection: Connection, sonolus_id: str, snapshot:
         int: Collaborations and invites restored.
     """
     data = json.loads(snapshot)
+    await connection.execute(
+        "SELECT 1 FROM charts WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
+        [item["chart_id"] for item in data.get("collaborations", [])],
+    )
     restored = await connection.fetchval(
         """
         WITH added AS (

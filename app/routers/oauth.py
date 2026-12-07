@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Form, Header, Query
 from fastapi.responses import JSONResponse
 from pydantic import Field, model_validator
 
-from app.auth.catalog import ALL_SCOPES, SCOPE_DESCRIPTIONS, OAuthScope, parse_scopes
+from app.auth.catalog import ALL_SCOPES, OAuthScope, parse_scopes, with_parents
 from app.auth.principal import Principal, auth
 from app.auth.tokens import (
     ACCESS_TOKEN_PREFIX,
@@ -24,7 +24,7 @@ from app.database import accounts as accounts_db
 from app.database import oauth as oauth_db
 from app.database.oauth import OAuthAppRow
 from app.errors import bad_request, not_found
-from app.models import schemas
+from app.models import present, schemas
 
 router = APIRouter(tags=["oauth"])
 
@@ -238,9 +238,7 @@ async def consent_screen(
         name=app.name,
         description=app.description,
         redirect_uri=redirect_uri,
-        scopes=[
-            schemas.ScopeInfo(scope=item, description=SCOPE_DESCRIPTIONS[item]) for item in scopes
-        ],
+        scopes=[present.scope_info(item) for item in scopes],
     )
 
 
@@ -272,7 +270,7 @@ async def authorize(
             hash_token(code),
             body.client_id,
             account.sonolus_id,
-            list(body.scopes),
+            with_parents(body.scopes),
             body.redirect_uri,
             body.code_challenge,
             context.constants.oauth.authorization_code_seconds,

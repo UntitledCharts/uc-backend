@@ -1,12 +1,15 @@
+import json
+import random
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
+from app.auth.catalog import ALL_CHART_PERMISSIONS
 from app.database import visibility_changes as visibility_changes_db
 from app.difficulties import Difficulty
 
@@ -22,6 +25,7 @@ from app.database.core import (
 )
 
 ChartStatus = Literal["PUBLIC", "UNLISTED", "PRIVATE"]
+Ownership = Literal["all", "mine", "others"]
 SortBy = Literal[
     "created_at",
     "published_at",
@@ -46,6 +50,7 @@ FILE_COLUMNS = (
 CHART_COLUMNS = """
     c.id,
     c.author,
+    c.storage_owner,
     a.sonolus_handle AS author_handle,
     a.sonolus_username AS author_username,
     a.deleted_at AS account_deleted_at,
@@ -79,6 +84,18 @@ CHART_COLUMNS = """
     c.chart_seconds
 """
 
+CREDITED_COLUMN = """
+    COALESCE((
+        SELECT jsonb_agg(
+            jsonb_build_object('id', ca.sonolus_id, 'handle', ca.sonolus_handle, 'username', ca.sonolus_username)
+            ORDER BY cc.added_at, cc.sonolus_id
+        )
+        FROM chart_collaborators cc
+        JOIN accounts ca ON ca.sonolus_id = cc.sonolus_id
+        WHERE cc.chart_id = c.id AND 'credit' = ANY (cc.permissions) AND ca.deleted_at IS NULL
+    ), '[]'::jsonb) AS credited
+"""
+
 CUSTOM_TAGS_TEXT = "lower(array_to_string(c.custom_tags, ' '))"
 OFFICIAL_TAGS_TEXT = "lower(array_to_string(c.tags, ' '))"
 
@@ -93,12 +110,28 @@ SORT_COLUMNS: dict[str, str] = {
 }
 
 
+class CreditedAccount(BaseModel):
+    """A collaborator credited on a chart.
+
+    Attributes:
+        id: Account id.
+        handle: Sonolus handle.
+        username: Sonolus display name.
+    """
+
+    id: str
+    handle: int
+    username: str
+
+
 class ChartRow(BaseModel):
     """A chart with its owner's account details.
 
     Attributes:
         id: Chart id.
         author: Owner account id.
+        storage_owner: Account whose storage prefix holds the chart's files: the uploader, which
+            stays the same when ownership moves.
         author_handle: Owner's Sonolus handle.
         author_username: Owner's Sonolus display name.
         account_deleted_at: Time the owner's account was marked for deletion.
@@ -131,10 +164,14 @@ class ChartRow(BaseModel):
         deleted_at: Time the chart was soft-deleted.
         chart_seconds: Time of the last note in seconds.
         liked: Whether the viewer liked the chart, when a viewer is known.
+        credited: Collaborators credited on the chart, earliest first.
+        member_permissions: The viewer's chart permissions, on lists of the viewer's own and shared
+            charts only.
     """
 
     id: str
     author: str
+    storage_owner: str
     author_handle: int
     author_username: str
     account_deleted_at: datetime | None = None
@@ -167,6 +204,21 @@ class ChartRow(BaseModel):
     deleted_at: datetime | None = None
     chart_seconds: float
     liked: bool | None = None
+    credited: list[CreditedAccount] = []
+    member_permissions: list[str] | None = None
+
+    @field_validator("credited", mode="before")
+    @classmethod
+    def _decode_credited(cls, value: object) -> object:
+        """Decode the credited column, which arrives as JSON text.
+
+        Args:
+            value: Stored value.
+
+        Returns:
+            object: The decoded list.
+        """
+        return json.loads(value) if isinstance(value, str) else value
 
     @property
     def charter_full(self) -> str:
@@ -194,6 +246,10 @@ class ChartFilters:
     Attributes:
         status: Visibility to list, None for any (own charts only).
         owned_by: Only charts of this owner.
+        member_id: Only charts this account owns or collaborates on, narrowed by ownership.
+        ownership: With member_id: all, only owned (mine) or only shared with it (others).
+        followee_ids: Only charts owned by, or crediting, one of these accounts.
+        hidden_owners: Leave out charts of these owners, the viewer's blocked accounts.
         owner_handle: Only charts owned by, or crediting, the account with this handle.
         credited_account: Only charts crediting this account as a collaborator.
         chart_tiers: Only these staff tiers, empty for none, None for any.
@@ -221,6 +277,10 @@ class ChartFilters:
 
     status: ChartStatus | None = "PUBLIC"
     owned_by: str | None = None
+    member_id: str | None = None
+    ownership: Ownership = "all"
+    followee_ids: list[str] | None = None
+    hidden_owners: list[str] = field(default_factory=list)
     owner_handle: int | None = None
     credited_account: str | None = None
     chart_tiers: frozenset[int] | None = None
@@ -309,7 +369,12 @@ _count_cache = CountCache()
 
 RANDOM_CACHE_SECONDS = 5.0
 
-_random_cache: dict[tuple[int, frozenset[int] | None], tuple[float, list["ChartRow"]]] = {}
+RANDOM_FALLBACK_SIZE = 512
+
+_random_pools: dict[frozenset[int] | None, tuple[float, list["ChartRow"]]] = {}
+_random_fallbacks: OrderedDict[
+    tuple[str, frozenset[int] | None], tuple[float, list["ChartRow"]]
+] = OrderedDict()
 
 
 STAFF_PICK_TIER = 1
@@ -382,7 +447,7 @@ async def get_chart(
         connection,
         ChartRow,
         f"""
-        SELECT {CHART_COLUMNS}{liked_select}
+        SELECT {CHART_COLUMNS}, {CREDITED_COLUMN}{liked_select}
         FROM charts c
         JOIN accounts a ON a.sonolus_id = c.author{liked_join}
         WHERE c.id = $1
@@ -407,7 +472,7 @@ async def get_charts(connection: Connection, chart_ids: list[str]) -> dict[str, 
         connection,
         ChartRow,
         f"""
-        SELECT {CHART_COLUMNS}
+        SELECT {CHART_COLUMNS}, {CREDITED_COLUMN}
         FROM charts c
         JOIN accounts a ON a.sonolus_id = c.author
         WHERE c.id = ANY($1::text[])
@@ -415,6 +480,81 @@ async def get_charts(connection: Connection, chart_ids: list[str]) -> dict[str, 
         list(set(chart_ids)),
     )
     return {row.id: row for row in rows}
+
+
+async def attach_extras(
+    connection: Connection, rows: list[ChartRow], member_id: str | None = None
+) -> list[ChartRow]:
+    """Fill in the credited collaborators of listed charts, and the member's chart permissions.
+
+    Args:
+        connection: Database connection.
+        rows: Charts without their credits.
+        member_id: Account whose chart permissions are added, None for none.
+
+    Returns:
+        list[ChartRow]: The charts with their extras, in the same order.
+    """
+    if not rows:
+        return rows
+    ids = [row.id for row in rows]
+    records = await connection.fetch(
+        """
+        SELECT cc.chart_id,
+               jsonb_agg(
+                   jsonb_build_object('id', ca.sonolus_id, 'handle', ca.sonolus_handle, 'username', ca.sonolus_username)
+                   ORDER BY cc.added_at, cc.sonolus_id
+               ) FILTER (WHERE 'credit' = ANY (cc.permissions) AND ca.deleted_at IS NULL) AS credited,
+               MAX(CASE WHEN cc.sonolus_id = $2 THEN array_to_string(cc.permissions, ',') END) AS member
+        FROM chart_collaborators cc
+        JOIN accounts ca ON ca.sonolus_id = cc.sonolus_id
+        WHERE cc.chart_id = ANY($1::text[])
+        GROUP BY cc.chart_id
+        """,
+        ids,
+        member_id,
+    )
+    extras = {record["chart_id"]: record for record in records}
+    result: list[ChartRow] = []
+    for row in rows:
+        record = extras.get(row.id)
+        update: dict[str, Any] = {
+            "credited": [
+                CreditedAccount.model_validate(item)
+                for item in (
+                    json.loads(record["credited"]) if record and record["credited"] else []
+                )
+            ]
+        }
+        if member_id is not None:
+            if row.author == member_id:
+                update["member_permissions"] = sorted(ALL_CHART_PERMISSIONS)
+            else:
+                member = record["member"] if record else None
+                update["member_permissions"] = sorted(member.split(",")) if member else []
+        result.append(row.model_copy(update=update))
+    return result
+
+
+def _member_condition(query: QueryBuilder, member_id: str, ownership: Ownership) -> str:
+    """Filter to charts an account owns or collaborates on.
+
+    Args:
+        query: Builder receiving the parameters.
+        member_id: Account id.
+        ownership: all, only owned (mine) or only shared with the account (others).
+
+    Returns:
+        str: The SQL condition.
+    """
+    member = query.param(member_id)
+    owned = f"c.author = {member}"
+    shared = f"c.id = ANY (ARRAY(SELECT mcc.chart_id FROM chart_collaborators mcc WHERE mcc.sonolus_id = {member}))"
+    if ownership == "mine":
+        return owned
+    if ownership == "others":
+        return shared
+    return f"({owned} OR {shared})"
 
 
 async def list_charts(
@@ -443,6 +583,8 @@ async def list_charts(
         query.where(f"c.status = {query.param(filters.status)}::chart_status")
     if filters.owned_by is not None:
         query.where(f"c.author = {query.param(filters.owned_by)}")
+    elif filters.member_id is not None:
+        query.where(_member_condition(query, filters.member_id, filters.ownership))
     elif filters.owner_handle is not None:
         handle = query.param(filters.owner_handle)
         query.where(
@@ -454,6 +596,17 @@ async def list_charts(
                     SELECT hcc.chart_id FROM chart_collaborators hcc
                     JOIN accounts ha ON ha.sonolus_id = hcc.sonolus_id
                     WHERE ha.sonolus_handle = {handle} AND 'credit' = ANY (hcc.permissions)
+                ))
+            )"""
+        )
+    if filters.followee_ids is not None:
+        followees = query.param(filters.followee_ids)
+        query.where(
+            f"""(
+                c.author = ANY ({followees}::text[])
+                OR c.id = ANY (ARRAY(
+                    SELECT fcc.chart_id FROM chart_collaborators fcc
+                    WHERE fcc.sonolus_id = ANY ({followees}::text[]) AND 'credit' = ANY (fcc.permissions)
                 ))
             )"""
         )
@@ -530,6 +683,21 @@ async def list_charts(
         )
     if filters.sort_by == "published_at":
         query.where("c.published_at IS NOT NULL")
+    personal = bool(
+        filters.owned_by
+        or filters.member_id
+        or filters.followee_ids is not None
+        or filters.liked_by
+        or filters.commented_by
+        or filters.credited_account
+        or filters.unreviewed
+    )
+    shared_where = query.where_clause()
+    shared_params = tuple(query.params)
+    hidden: str | None = None
+    if filters.hidden_owners:
+        hidden = query.param(filters.hidden_owners)
+        query.where(f"c.author NOT IN (SELECT unnest({hidden}::text[]))")
     where_clause = query.where_clause()
     count_params = tuple(query.params)
     liked_select, liked_join = _liked_join(query, viewer_id)
@@ -556,70 +724,142 @@ async def list_charts(
         """,
         *query.params,
     )
+    rows = await attach_extras(connection, rows, filters.member_id)
     if 0 < len(rows) < page_size or (page == 0 and not rows):
         return rows, page * page_size + len(rows)
+    if personal:
+        total = await fetch_value(
+            connection,
+            f"SELECT COUNT(*) FROM charts c JOIN accounts a ON a.sonolus_id = c.author {where_clause}",
+            *count_params,
+        )
+        return rows, int(total)
     count_sql = f"""
         SELECT COUNT(*) FROM charts c
         JOIN accounts a ON a.sonolus_id = c.author
-        {where_clause}
+        {shared_where}
         """
-    personal = (
-        filters.owned_by
-        or filters.liked_by
-        or filters.commented_by
-        or filters.credited_account
-        or filters.unreviewed
-    )
-    cache_key = None if personal else CountCache.key(count_sql, count_params)
-    cached = _count_cache.get(cache_key) if cache_key else None
-    if cached is not None:
-        return rows, cached
-    total = int(await fetch_value(connection, count_sql, *count_params))
-    if cache_key:
+    cache_key = CountCache.key(count_sql, shared_params)
+    total = _count_cache.get(cache_key)
+    if total is None:
+        total = int(await fetch_value(connection, count_sql, *shared_params))
         _count_cache.put(cache_key, total)
+    if filters.hidden_owners:
+        blocked_where = shared_where + f" AND c.author = ANY (${len(shared_params) + 1}::text[])"
+        hidden_total = await fetch_value(
+            connection,
+            f"SELECT COUNT(*) FROM charts c JOIN accounts a ON a.sonolus_id = c.author {blocked_where}",
+            *shared_params,
+            filters.hidden_owners,
+        )
+        total = max(total - int(hidden_total), 0)
     return rows, total
 
 
-async def random_charts(
-    connection: Connection, count: int, viewer_id: str | None, chart_tiers: frozenset[int] | None
+async def _pick_random(
+    connection: Connection,
+    count: int,
+    chart_tiers: frozenset[int] | None,
+    hidden_owners: list[str],
 ) -> list[ChartRow]:
-    """Pick random public charts, reusing the same pick per worker for a few seconds.
+    """Pick random public charts straight from the database.
+
+    Args:
+        connection: Database connection.
+        count: Charts to pick.
+        chart_tiers: Only these staff tiers, empty for none, None for any.
+        hidden_owners: Leave out charts of these owners.
+
+    Returns:
+        list[ChartRow]: The charts with their credits.
+    """
+    query = QueryBuilder()
+    query.where("c.status = 'PUBLIC'")
+    query.where("c.deleted_at IS NULL")
+    query.where("a.deleted_at IS NULL")
+    if chart_tiers is not None:
+        query.where(tier_condition(query, chart_tiers))
+    if hidden_owners:
+        query.where(f"c.author NOT IN (SELECT unnest({query.param(hidden_owners)}::text[]))")
+    limit = query.param(count)
+    rows = await fetch_all(
+        connection,
+        ChartRow,
+        f"""
+        SELECT {CHART_COLUMNS}
+        FROM charts c
+        JOIN accounts a ON a.sonolus_id = c.author
+        {query.where_clause()}
+        ORDER BY RANDOM()
+        LIMIT {limit}
+        """,
+        *query.params,
+    )
+    return await attach_extras(connection, rows)
+
+
+async def random_charts(
+    connection: Connection,
+    count: int,
+    pool_size: int,
+    viewer_id: str | None,
+    chart_tiers: frozenset[int] | None,
+    hidden_owners: list[str],
+) -> list[ChartRow]:
+    """Pick random public charts from a pool each worker refreshes every few seconds.
+
+    Viewers who block so many owners that the pool runs short get their own pick, kept for the
+    same few seconds.
 
     Args:
         connection: Database connection.
         count: Charts to return.
+        pool_size: Charts in each worker's pool.
         viewer_id: Viewer whose likes are reported.
         chart_tiers: Only these staff tiers, empty for none, None for any.
+        hidden_owners: Leave out charts of these owners, the viewer's blocked accounts.
 
     Returns:
         list[ChartRow]: The charts.
     """
-    key = (count, chart_tiers)
-    cached = _random_cache.get(key)
-    if cached is not None and cached[0] >= time.monotonic():
-        rows = cached[1]
+    now = time.monotonic()
+    cached = _random_pools.get(chart_tiers)
+    if cached is not None and cached[0] >= now:
+        pool = cached[1]
     else:
-        query = QueryBuilder()
-        query.where("c.status = 'PUBLIC'")
-        query.where("c.deleted_at IS NULL")
-        query.where("a.deleted_at IS NULL")
-        if chart_tiers is not None:
-            query.where(tier_condition(query, chart_tiers))
-        limit = query.param(count)
-        rows = await fetch_all(
-            connection,
-            ChartRow,
-            f"""
-            SELECT {CHART_COLUMNS}
-            FROM charts c
-            JOIN accounts a ON a.sonolus_id = c.author
-            {query.where_clause()}
-            ORDER BY RANDOM()
-            LIMIT {limit}
-            """,
-            *query.params,
-        )
-        _random_cache[key] = (time.monotonic() + RANDOM_CACHE_SECONDS, rows)
+        pool = await _pick_random(connection, pool_size, chart_tiers, [])
+        _random_pools[chart_tiers] = (now + RANDOM_CACHE_SECONDS, pool)
+    hidden = set(hidden_owners)
+    available = [row for row in pool if row.author not in hidden]
+    if len(available) < count and len(pool) >= pool_size and viewer_id is not None:
+        key = (viewer_id, chart_tiers)
+        fallback = _random_fallbacks.get(key)
+        if fallback is not None and fallback[0] >= now:
+            rows = [row for row in fallback[1] if row.author not in hidden]
+        else:
+            rows = await _pick_random(connection, count, chart_tiers, hidden_owners)
+            _random_fallbacks[key] = (now + RANDOM_CACHE_SECONDS, rows)
+            _random_fallbacks.move_to_end(key)
+            while len(_random_fallbacks) > RANDOM_FALLBACK_SIZE:
+                _random_fallbacks.popitem(last=False)
+    else:
+        rows = random.sample(available, min(count, len(available)))
+    return await mark_liked(connection, rows, viewer_id)
+
+
+async def mark_liked(
+    connection: Connection, rows: list[ChartRow], viewer_id: str | None
+) -> list[ChartRow]:
+    """Report which charts a viewer liked.
+
+    Args:
+        connection: Database connection.
+        rows: Charts.
+        viewer_id: Viewer, None to leave the charts as they are.
+
+    Returns:
+        list[ChartRow]: The charts with liked set.
+    """
     if viewer_id is None or not rows:
         return rows
     liked = {
@@ -732,11 +972,12 @@ async def hard_delete(
             it regardless.
 
     Returns:
-        tuple[bool, str | None]: Whether a row was deleted, and its owner id.
+        tuple[bool, str | None]: Whether a row was deleted, and the account its files are stored
+            under.
     """
     if grace_days is None:
         record = await connection.fetchrow(
-            "DELETE FROM charts WHERE id = $1 RETURNING author", chart_id
+            "DELETE FROM charts WHERE id = $1 RETURNING storage_owner", chart_id
         )
     else:
         record = await connection.fetchrow(
@@ -744,14 +985,14 @@ async def hard_delete(
             DELETE FROM charts
             WHERE id = $1 AND deleted_at IS NOT NULL
               AND deleted_at <= CURRENT_TIMESTAMP - make_interval(days => $2)
-            RETURNING author
+            RETURNING storage_owner
             """,
             chart_id,
             grace_days,
         )
     if record is None:
         return False, None
-    return True, record["author"]
+    return True, record["storage_owner"]
 
 
 async def list_charts_to_purge(connection: Connection, grace_days: int, limit: int) -> list[str]:
@@ -916,14 +1157,17 @@ async def set_notice(connection: Connection, chart_id: str, notice: str | None) 
 
 
 async def set_status(
-    connection: Connection, chart_id: str, status: ChartStatus
+    connection: Connection, chart_id: str, status: ChartStatus, notice_delay: float
 ) -> StatusChange | None:
     """Change a chart's visibility and keep leaderboards and promotions in sync.
+
+    A change to a chart its followers haven't heard about yet (re)starts its release notice wait.
 
     Args:
         connection: Database connection inside a transaction.
         chart_id: Chart id.
         status: New visibility.
+        notice_delay: Seconds the release notice waits, so undoing the change cancels it.
 
     Returns:
         StatusChange | None: What changed, or None when the chart doesn't exist.
@@ -940,7 +1184,12 @@ async def set_status(
             updated_at = CURRENT_TIMESTAMP,
             published_at = CASE WHEN $2 = 'PUBLIC' AND c.published_at IS NULL THEN CURRENT_TIMESTAMP ELSE c.published_at END,
             scheduled_publish = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.scheduled_publish END,
-            notice = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.notice END
+            notice = CASE WHEN $2 = 'PUBLIC' THEN NULL ELSE c.notice END,
+            release_notice_due = CASE
+                WHEN NOT c.release_announced AND previous.status <> $2::chart_status
+                    THEN CURRENT_TIMESTAMP + make_interval(secs => $3)
+                ELSE c.release_notice_due
+            END
         FROM previous
         WHERE c.id = $1
         RETURNING previous.status::text AS previous_status, c.status::text AS status,
@@ -950,6 +1199,7 @@ async def set_status(
         """,
         chart_id,
         status,
+        notice_delay,
     )
     if change is None:
         return None
@@ -1013,37 +1263,126 @@ async def lock_publish_state(connection: Connection, chart_id: str) -> PublishSt
 
 
 async def set_scheduled_publish(
-    connection: Connection, chart_id: str, publish_at: datetime | None
+    connection: Connection, chart_id: str, publish_at: datetime | None, notice_delay: float
 ) -> tuple[bool, datetime | None]:
     """Set or clear a chart's scheduled publish time.
+
+    A change to a chart its followers haven't heard about yet (re)starts its release notice wait.
 
     Args:
         connection: Database connection.
         chart_id: Chart id.
         publish_at: New publish time, or None to cancel.
+        notice_delay: Seconds the release notice waits, so undoing the change cancels it.
 
     Returns:
         tuple[bool, datetime | None]: Whether the chart exists, and the previous publish time.
     """
     record = await connection.fetchrow(
         """
-        UPDATE charts c SET scheduled_publish = $2, updated_at = CURRENT_TIMESTAMP
+        UPDATE charts c
+        SET scheduled_publish = $2,
+            updated_at = CURRENT_TIMESTAMP,
+            release_notice_due = CASE
+                WHEN NOT c.release_announced AND previous.scheduled_publish IS DISTINCT FROM $2
+                    THEN CURRENT_TIMESTAMP + make_interval(secs => $3)
+                ELSE c.release_notice_due
+            END
         FROM (SELECT id, scheduled_publish FROM charts WHERE id = $1 FOR UPDATE) previous
         WHERE c.id = previous.id
         RETURNING previous.scheduled_publish AS previous
         """,
         chart_id,
         publish_at,
+        notice_delay,
     )
     if record is None:
         return False, None
     return True, record["previous"]
 
 
+async def list_due_release_notices(connection: Connection, limit: int) -> list[str]:
+    """List charts whose release notice wait is over, longest waiting first.
+
+    Args:
+        connection: Database connection.
+        limit: Most charts listed.
+
+    Returns:
+        list[str]: Chart ids.
+    """
+    records = await connection.fetch(
+        """
+        SELECT id FROM charts WHERE release_notice_due <= CURRENT_TIMESTAMP
+        ORDER BY release_notice_due LIMIT $1
+        """,
+        limit,
+    )
+    return [record["id"] for record in records]
+
+
+class ReleaseNotice(BaseModel):
+    """What a chart's followers are told once its release notice wait is over.
+
+    Attributes:
+        publish_at: Scheduled publish time when the chart was scheduled, None when it came out.
+    """
+
+    publish_at: datetime | None
+
+
+async def claim_release_notice(connection: Connection, chart_id: str) -> ReleaseNotice | None:
+    """Take a chart's due release notice, deciding from the chart as it is now what followers hear.
+
+    Nothing is told when the change was undone, the chart or its owner is pending deletion, or
+    followers already heard about it.
+
+    Args:
+        connection: Database connection inside a transaction.
+        chart_id: Chart id.
+
+    Returns:
+        ReleaseNotice | None: The notice to send, or None.
+    """
+    record = await connection.fetchrow(
+        """
+        WITH due AS (
+            SELECT c.id,
+                   c.deleted_at IS NULL AND a.deleted_at IS NULL AND NOT c.release_announced
+                       AS open,
+                   c.status = 'PUBLIC' AS public,
+                   CASE
+                       WHEN c.status <> 'PUBLIC' AND NOT c.schedule_announced
+                            AND c.scheduled_publish > CURRENT_TIMESTAMP
+                           THEN c.scheduled_publish
+                   END AS publish_at
+            FROM charts c
+            LEFT JOIN accounts a ON a.sonolus_id = c.author
+            WHERE c.id = $1 AND c.release_notice_due <= CURRENT_TIMESTAMP
+            FOR UPDATE OF c
+        )
+        UPDATE charts c
+        SET release_notice_due = NULL,
+            release_announced = c.release_announced OR (due.open AND due.public),
+            schedule_announced = c.schedule_announced OR (due.open AND due.publish_at IS NOT NULL)
+        FROM due
+        WHERE c.id = due.id
+        RETURNING due.open AND due.public AS published,
+                  CASE WHEN due.open THEN due.publish_at END AS publish_at
+        """,
+        chart_id,
+    )
+    if record is None or not (record["published"] or record["publish_at"] is not None):
+        return None
+    return ReleaseNotice(publish_at=None if record["published"] else record["publish_at"])
+
+
 async def publish_due_charts(
     connection: Connection, limit: int, min_seconds: float
 ) -> list[tuple[str, bool]]:
     """Publish charts whose scheduled time has passed, skipping ones too short or without a difficulty.
+
+    Followers who haven't heard about a published chart yet are told on the next notice pass.
 
     Args:
         connection: Database connection inside a transaction.
@@ -1072,7 +1411,10 @@ async def publish_due_charts(
             scheduled_publish = NULL,
             notice = NULL,
             updated_at = CURRENT_TIMESTAMP,
-            published_at = COALESCE(c.published_at, CURRENT_TIMESTAMP)
+            published_at = COALESCE(c.published_at, CURRENT_TIMESTAMP),
+            release_notice_due = CASE
+                WHEN c.release_announced THEN c.release_notice_due ELSE CURRENT_TIMESTAMP
+            END
         FROM due
         WHERE c.id = due.id
         RETURNING c.id, (due.published_at IS NULL) AS first_publish,
@@ -1097,15 +1439,19 @@ async def publish_due_charts(
     return published
 
 
-async def add_like(connection: Connection, chart_id: str, sonolus_id: str) -> None:
+async def add_like(connection: Connection, chart_id: str, sonolus_id: str) -> bool:
     """Like a chart the account can see.
 
     Args:
         connection: Database connection.
         chart_id: Chart id.
         sonolus_id: Liking account.
+
+    Returns:
+        bool: Whether the like is new.
     """
-    await connection.execute(
+    added = await fetch_value(
+        connection,
         """
         INSERT INTO chart_likes (chart_id, sonolus_id, created_at)
         SELECT $1, $2, CURRENT_TIMESTAMP
@@ -1114,10 +1460,12 @@ async def add_like(connection: Connection, chart_id: str, sonolus_id: str) -> No
             WHERE id = $1 AND (status IN ('UNLISTED', 'PUBLIC') OR (status = 'PRIVATE' AND author = $2))
         )
         ON CONFLICT DO NOTHING
+        RETURNING true
         """,
         chart_id,
         sonolus_id,
     )
+    return bool(added)
 
 
 async def remove_like(connection: Connection, chart_id: str, sonolus_id: str) -> None:

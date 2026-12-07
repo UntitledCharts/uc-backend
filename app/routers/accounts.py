@@ -25,16 +25,38 @@ from app.database import notifications as notifications_db
 from app.database import oauth as oauth_db
 from app.database import permissions as permissions_db
 from app.database import sessions as sessions_db
+from app.database import social as social_db
 from app.database import staff_actions as staff_actions_db
 from app.database.accounts import AccountRow
 from app.database.charts import ChartFilters
 from app.database.core import Connection
-from app.errors import bad_request, not_found
+from app.database.social import FollowRow
+from app.errors import bad_request, conflict, forbidden, not_found
 from app.models import present, schemas
 from app.services import account_collaborations, account_tags, notify, purge, staff_log
 from app.services.chart_access import check_chart_id, listable
 
 router = APIRouter(prefix="/v1", tags=["accounts"])
+
+
+class FollowBody(schemas.Schema):
+    """How to follow an account.
+
+    Attributes:
+        notify: Whether to hear about its new charts.
+    """
+
+    notify: bool = True
+
+
+class FollowBell(schemas.Schema):
+    """A followed account's bell.
+
+    Attributes:
+        notify: Whether to hear about its new charts.
+    """
+
+    notify: bool
 
 
 class BanRequest(schemas.Schema):
@@ -77,7 +99,7 @@ class SendNotification(schemas.Schema):
 
 
 async def _target_account(connection: Connection, sonolus_id: str) -> AccountRow:
-    """Load an account acted on by staff, or fail.
+    """Load an account, or fail.
 
     Args:
         connection: Database connection.
@@ -172,11 +194,275 @@ async def get_profile(
             0,
             context.constants.charts.profile_top_charts,
         )
+        viewer: schemas.ProfileViewer | None = None
+        viewer_id = principal.sonolus_id
+        if viewer_id is not None and viewer_id != account_id:
+            follow = await social_db.get_follow(connection, viewer_id, account_id)
+            viewer = schemas.ProfileViewer(
+                following=follow is not None,
+                notify=follow is not None and follow.notify,
+                blocked=await social_db.is_blocked(connection, viewer_id, account_id),
+            )
     return schemas.Profile(
         account=present.public_account(account, permissions, badges, context.storage),
         charts=[present.chart(row, context.storage) for row in rows],
         collaborations=[present.chart(row, context.storage) for row in credited],
+        viewer=viewer,
     )
+
+
+async def _social_target(connection: Connection, account_id: str) -> AccountRow:
+    """Load an account someone follows or blocks.
+
+    Args:
+        connection: Database connection.
+        account_id: Account id.
+
+    Returns:
+        AccountRow: The account.
+    """
+    account = await accounts_db.get_account(connection, account_id)
+    if account is None or account.deleted_at is not None:
+        raise not_found("error.account.not_found")
+    return account
+
+
+@router.put("/accounts/{account_id}/follow", response_model=schemas.FollowState)
+async def follow_account(
+    account_id: str,
+    body: FollowBody,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False, banned=False))],
+) -> schemas.FollowState:
+    """Follow an account, or turn its new chart notifications on or off.
+
+    Args:
+        account_id: Account to follow.
+        body: Follow options.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.FollowState: The follow.
+    """
+    account = principal.require_account()
+    if account_id == account.sonolus_id:
+        raise bad_request("error.follow.self")
+    async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, account_id])
+        await _social_target(connection, account_id)
+        if await social_db.blocked_either_way(connection, account.sonolus_id, account_id):
+            raise forbidden("error.follow.blocked")
+        existing = await social_db.get_follow(connection, account.sonolus_id, account_id)
+        if existing is None and (
+            await social_db.following_count(connection, account.sonolus_id)
+            >= context.constants.social.max_following
+        ):
+            raise conflict("error.follow.limit", limit=context.constants.social.max_following)
+        created = await social_db.follow(connection, account.sonolus_id, account_id, body.notify)
+        if created and await social_db.claim_follow_notice(
+            connection, account.sonolus_id, account_id
+        ):
+            await notify.new_follower(connection, account, account_id)
+    return schemas.FollowState(following=True, notify=body.notify)
+
+
+@router.patch("/accounts/{account_id}/follow", response_model=schemas.FollowState)
+async def set_follow_bell(
+    account_id: str,
+    body: FollowBell,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
+) -> schemas.FollowState:
+    """Turn new chart notifications of a followed account on or off, never following it.
+
+    Args:
+        account_id: Followed account.
+        body: The bell.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        schemas.FollowState: The follow.
+    """
+    account = principal.require_account()
+    async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, account_id])
+        if not await social_db.set_follow_notify(
+            connection, account.sonolus_id, account_id, body.notify
+        ):
+            raise not_found("error.follow.not_following")
+    return schemas.FollowState(following=True, notify=body.notify)
+
+
+@router.delete("/accounts/{account_id}/follow", status_code=204)
+async def unfollow_account(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
+) -> Response:
+    """Stop following an account.
+
+    Args:
+        account_id: Followed account.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        Response: Empty response.
+    """
+    account = principal.require_account()
+    async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, account_id])
+        await social_db.unfollow(connection, account.sonolus_id, account_id)
+    return Response(status_code=204)
+
+
+async def _follow_page(
+    context: AppContext,
+    connection: Connection,
+    rows: list[FollowRow],
+    total: int,
+    page: int,
+    other: str,
+    show_notify: bool,
+) -> schemas.Page[schemas.FollowEntry]:
+    """Present a page of follows.
+
+    Args:
+        context: App context.
+        connection: Database connection.
+        rows: The follows.
+        total: Follows in total.
+        page: Zero-based page.
+        other: Which side of each follow is listed, follower_id or followee_id.
+        show_notify: Whether to include the bell, on the caller's own following list.
+
+    Returns:
+        schemas.Page[schemas.FollowEntry]: The page.
+    """
+    ids = [getattr(row, other) for row in rows]
+    accounts = await accounts_db.get_accounts(connection, ids)
+    tags = await account_tags.load(connection, ids, context.storage)
+    return schemas.Page[schemas.FollowEntry](
+        items=[
+            schemas.FollowEntry(
+                account=present.tagged_account(
+                    accounts[getattr(row, other)], tags, context.storage
+                ),
+                created_at=row.created_at,
+                notify=row.notify if show_notify else None,
+            )
+            for row in rows
+            if getattr(row, other) in accounts
+        ],
+        page=page,
+        page_count=present.page_count(total, context.constants.social.page_size),
+    )
+
+
+@router.get("/accounts/{account_id}/followers", response_model=schemas.Page[schemas.FollowEntry])
+async def list_followers(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+    page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+) -> schemas.Page[schemas.FollowEntry]:
+    """List an account's followers, newest first.
+
+    Args:
+        account_id: Account id.
+        context: App context.
+        principal: The caller.
+        page: Zero-based page.
+
+    Returns:
+        schemas.Page[schemas.FollowEntry]: The page.
+    """
+    page_size = context.constants.social.page_size
+    async with context.database.connection() as connection:
+        await _target_account(connection, account_id)
+        rows, total = await social_db.list_followers(connection, account_id, page, page_size)
+        return await _follow_page(context, connection, rows, total, page, "follower_id", False)
+
+
+@router.get("/accounts/{account_id}/following", response_model=schemas.Page[schemas.FollowEntry])
+async def list_following(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth())],
+    page: Annotated[int, Query(ge=0, le=1000000)] = 0,
+) -> schemas.Page[schemas.FollowEntry]:
+    """List the accounts an account follows, newest first.
+
+    Args:
+        account_id: Account id.
+        context: App context.
+        principal: The caller.
+        page: Zero-based page.
+
+    Returns:
+        schemas.Page[schemas.FollowEntry]: The page, with bells on the caller's own list.
+    """
+    page_size = context.constants.social.page_size
+    own = principal.sonolus_id == account_id and not principal.is_oauth
+    async with context.database.connection() as connection:
+        await _target_account(connection, account_id)
+        rows, total = await social_db.list_following(connection, account_id, page, page_size)
+        return await _follow_page(context, connection, rows, total, page, "followee_id", own)
+
+
+@router.put("/accounts/{account_id}/block", status_code=204)
+async def block_account(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
+) -> Response:
+    """Block an account, ending follows, invites and ownership offers between the two.
+
+    Args:
+        account_id: Account to block.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        Response: Empty response.
+    """
+    account = principal.require_account()
+    if account_id == account.sonolus_id:
+        raise bad_request("error.block.self")
+    async with context.database.transaction() as connection:
+        await social_db.lock_accounts(connection, [account.sonolus_id, account_id])
+        await _social_target(connection, account_id)
+        if not await social_db.is_blocked(connection, account.sonolus_id, account_id) and (
+            await social_db.block_count(connection, account.sonolus_id)
+            >= context.constants.social.max_blocks
+        ):
+            raise conflict("error.block.limit", limit=context.constants.social.max_blocks)
+        await social_db.block(connection, account.sonolus_id, account_id)
+    return Response(status_code=204)
+
+
+@router.delete("/accounts/{account_id}/block", status_code=204)
+async def unblock_account(
+    account_id: str,
+    context: Annotated[AppContext, Depends(get_context)],
+    principal: Annotated[Principal, Depends(auth(account=True, oauth=False))],
+) -> Response:
+    """Remove a block.
+
+    Args:
+        account_id: Blocked account.
+        context: App context.
+        principal: The caller.
+
+    Returns:
+        Response: Empty response.
+    """
+    account = principal.require_account()
+    async with context.database.connection() as connection:
+        await social_db.unblock(connection, account.sonolus_id, account_id)
+    return Response(status_code=204)
 
 
 @router.get("/accounts/{account_id}/stats", response_model=schemas.AccountStats)
